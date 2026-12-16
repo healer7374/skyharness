@@ -139,6 +139,8 @@ public final class SkyAppController: ObservableObject {
     private var workerTask: Task<Void, Never>?
     private var latestGeometry: DisplayGeometry
     private var confirmationContinuation: CheckedContinuation<Bool, Never>?
+    private var pendingUserTranscript: String = ""
+    private var pendingAITranscript: String = ""
 
     public init() {
         let loadedConfig = configStore.load()
@@ -461,21 +463,26 @@ public final class SkyAppController: ObservableObject {
             audioPipeline.enqueueOutputPCM24k(pcm24k)
 
         case .inputTranscript(let text, let isFinal):
-            hudController.viewModel.subtitle = "You: \(text)"
+            pendingUserTranscript += text
+            hudController.viewModel.subtitle = "\(resolvedLanguage == .zhHans ? "你" : "You"): \(pendingUserTranscript)"
             await frameRefreshSignal.requestImmediateFrame()
             if isFinal {
-                appendTimeline(.voice, title: text, detail: resolvedLanguage == .zhHans ? "语音指令" : "Voice Input")
-                recordTrace(kind: .transcript, summary: "User: \(text)")
+                flushTranscriptBuffers(userOnly: true)
             }
 
         case .outputTranscript(let text, let isFinal):
-            hudController.viewModel.subtitle = text
+            flushTranscriptBuffers(userOnly: true)
+            pendingAITranscript += text
+            hudController.viewModel.subtitle = pendingAITranscript
             if isFinal {
-                appendTimeline(.voice, title: text, detail: "SkyHarness")
-                recordTrace(kind: .transcript, summary: "AI: \(text)")
+                flushTranscriptBuffers(userOnly: false)
             }
 
+        case .turnCompleted:
+            flushTranscriptBuffers(userOnly: false)
+
         case .interrupted:
+            flushTranscriptBuffers(userOnly: false)
             audioPipeline.flushPlayback()
             hudController.viewModel.sessionState = .listening
             hudController.viewModel.subtitle = t(.hudInterrupted)
@@ -1078,6 +1085,22 @@ public final class SkyAppController: ObservableObject {
         guard let recorder = traceRecorder else { return }
         Task {
             _ = try? await recorder.record(kind: kind, summary: summary)
+        }
+    }
+
+    private func flushTranscriptBuffers(userOnly: Bool) {
+        let userText = pendingUserTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !userText.isEmpty {
+            pendingUserTranscript = ""
+            appendTimeline(.voice, title: userText, detail: resolvedLanguage == .zhHans ? "你的语音" : "You")
+            recordTrace(kind: .transcript, summary: "User: \(userText)")
+        }
+        guard !userOnly else { return }
+        let aiText = pendingAITranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !aiText.isEmpty {
+            pendingAITranscript = ""
+            appendTimeline(.voice, title: aiText, detail: "SkyHarness")
+            recordTrace(kind: .transcript, summary: "AI: \(aiText)")
         }
     }
 

@@ -88,6 +88,7 @@ public final class VoiceAudioPipeline: @unchecked Sendable {
     private var inputMuted = false
     private var pendingPlaybackBuffers = 0
     private var playbackGeneration = 0
+    private var hardwareVPIOUnavailable = false
     private var activeEchoProtection: AudioEchoProtectionKind = .hardwareVPIO
     private var echoGate = SwiftAdaptiveEchoGate(mode: .speaker)
     private var onPlaybackIdle: (@Sendable () -> Void)?
@@ -158,24 +159,40 @@ public final class VoiceAudioPipeline: @unchecked Sendable {
         echoGate.mode = monitoringMode
         echoGate.reset()
 
-        do {
-            try startInternal(enableVoiceProcessing: true, onInputPCM16: onInputPCM16)
-            activeEchoProtection = .hardwareVPIO
-            isRunning = true
-            return .hardwareVPIO
-        } catch {
-            // Cleanly discard the failed VPIO engine and retry with standard AVAudioEngine + software echo gate.
-            cleanupEngineLocked()
+        // Multi-channel MacBook mic arrays (e.g. 3-ch MacBook Air) and previously failed VPIO
+        // devices trigger CoreAudio -10875 on subsequent starts; skip VPIO directly on those devices.
+        let shouldAttemptVPIO = !hardwareVPIOUnavailable && Self.isHardwareVPIOLikelySupported()
+
+        if shouldAttemptVPIO {
             do {
-                try startInternal(enableVoiceProcessing: false, onInputPCM16: onInputPCM16)
-                activeEchoProtection = .softwareAdaptiveGate
+                try startInternal(enableVoiceProcessing: true, onInputPCM16: onInputPCM16)
+                activeEchoProtection = .hardwareVPIO
                 isRunning = true
-                return .softwareAdaptiveGate
-            } catch let fallbackError {
+                return .hardwareVPIO
+            } catch {
+                hardwareVPIOUnavailable = true
                 cleanupEngineLocked()
-                throw AudioPipelineError.engineStartFailed(fallbackError.localizedDescription)
+                // Allow coreaudiod a brief moment to release the failed VPIO aggregate unit.
+                Thread.sleep(forTimeInterval: 0.15)
             }
         }
+
+        do {
+            try startInternal(enableVoiceProcessing: false, onInputPCM16: onInputPCM16)
+            activeEchoProtection = .softwareAdaptiveGate
+            isRunning = true
+            return .softwareAdaptiveGate
+        } catch let fallbackError {
+            cleanupEngineLocked()
+            throw AudioPipelineError.engineStartFailed(fallbackError.localizedDescription)
+        }
+    }
+
+    private static func isHardwareVPIOLikelySupported() -> Bool {
+        let probe = AVAudioEngine()
+        let chCount = probe.inputNode.outputFormat(forBus: 0).channelCount
+        // Apple's macOS AUVPIO commonly fails kAUInitialize (-10875) on >2-channel mic arrays.
+        return chCount >= 1 && chCount <= 2
     }
 
     private func startInternal(

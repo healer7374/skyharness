@@ -36,6 +36,7 @@ public enum RealtimeSessionEvent: Sendable {
     case audioOutputPCM(Data)
     case inputTranscript(String, isFinal: Bool)
     case outputTranscript(String, isFinal: Bool)
+    case turnCompleted
     case toolCallRequested(RealtimeToolCall)
     case interrupted
     case disconnected(reason: String?)

@@ -68,6 +68,7 @@ class GeminiLiveClient:
         self._resumption_handle: str | None = None
         self._user_disconnected: bool = False
         self._reconnect_attempt: int = 0
+        self._setup_complete: bool = False
 
     async def connect(self, system_instruction: str) -> None:
         api_key = self._creds.api_key(ProviderKind.GEMINI)
@@ -82,6 +83,7 @@ class GeminiLiveClient:
 
     async def disconnect(self) -> None:
         self._user_disconnected = True
+        self._setup_complete = False
         if self._recv_task is not None:
             self._recv_task.cancel()
             self._recv_task = None
@@ -103,7 +105,7 @@ class GeminiLiveClient:
             yield item
 
     async def send_audio_pcm(self, pcm16_data: bytes) -> None:
-        if self._ws is None:
+        if self._ws is None or not self._setup_complete:
             return
         await self._send_json(
             {
@@ -119,7 +121,7 @@ class GeminiLiveClient:
         )
 
     async def send_video_frame_jpeg(self, jpeg_data: bytes) -> None:
-        if self._ws is None:
+        if self._ws is None or not self._setup_complete:
             return
         await self._send_json(
             {
@@ -193,6 +195,7 @@ class GeminiLiveClient:
         }
 
     async def _open_socket_and_setup(self) -> None:
+        self._setup_complete = False
         if self._ws is not None:
             try:
                 await self._ws.close()
@@ -201,6 +204,9 @@ class GeminiLiveClient:
         url = self.build_websocket_url(self._api_key)
         self._ws = await websockets.connect(url, max_size=16 * 1024 * 1024)
         await self._send_json(self.build_setup_payload(self._system_instruction, self._resumption_handle))
+        # Wait for setupComplete handshake before allowing audio/video frames.
+        await self._ws.recv()
+        self._setup_complete = True
         self._reconnect_attempt = 0
         await self._queue.put(RealtimeSessionEvent(kind="connected"))
         self._recv_task = asyncio.create_task(self._receive_loop(self._ws))

@@ -65,6 +65,7 @@ public actor GeminiLiveClient: RealtimeSessionProvider {
     private var resumptionHandle: String?
     private var userInitiatedDisconnect = false
     private var consecutiveReconnects = 0
+    private var isSetupComplete = false
 
     public init(
         endpoint: ProviderEndpointConfig = ProviderEndpointConfig(
@@ -98,6 +99,7 @@ public actor GeminiLiveClient: RealtimeSessionProvider {
 
     public func disconnect() async {
         userInitiatedDisconnect = true
+        isSetupComplete = false
         receiveTask?.cancel()
         receiveTask = nil
         webSocketTask?.cancel(with: .normalClosure, reason: nil)
@@ -107,7 +109,7 @@ public actor GeminiLiveClient: RealtimeSessionProvider {
     }
 
     public func sendAudioPCM(_ pcm16Data: Data) async throws {
-        guard webSocketTask != nil else { return }
+        guard webSocketTask != nil, isSetupComplete else { return }
         let payload: [String: Any] = [
             "realtimeInput": [
                 "mediaChunks": [
@@ -122,7 +124,7 @@ public actor GeminiLiveClient: RealtimeSessionProvider {
     }
 
     public func sendVideoFrameJPEG(_ jpegData: Data) async throws {
-        guard webSocketTask != nil else { return }
+        guard webSocketTask != nil, isSetupComplete else { return }
         let payload: [String: Any] = [
             "realtimeInput": [
                 "mediaChunks": [
@@ -185,6 +187,7 @@ public actor GeminiLiveClient: RealtimeSessionProvider {
     private func openSocketAndSetup() async throws {
         receiveTask?.cancel()
         webSocketTask?.cancel(with: .goingAway, reason: nil)
+        isSetupComplete = false
 
         let url = try buildWebSocketURL(apiKey: activeAPIKey)
         let session = URLSession(configuration: .default)
@@ -197,6 +200,18 @@ public actor GeminiLiveClient: RealtimeSessionProvider {
             resumptionHandle: resumptionHandle
         )
         try await sendJSON(setupPayload)
+
+        // Wait for the server's setupComplete handshake before streaming audio/video frames.
+        let handshakeMsg = try await task.receive()
+        switch handshakeMsg {
+        case .string(let s):
+            _ = Self.parseServerMessage(Data(s.utf8))
+        case .data(let d):
+            _ = Self.parseServerMessage(d)
+        @unknown default:
+            break
+        }
+        isSetupComplete = true
 
         consecutiveReconnects = 0
         continuation.yield(.connected)
@@ -319,6 +334,9 @@ public actor GeminiLiveClient: RealtimeSessionProvider {
                         parsed.append(.audioOutputPCM(audio))
                     }
                 }
+            }
+            if let turnComplete = serverContent["turnComplete"] as? Bool, turnComplete {
+                parsed.append(.turnCompleted)
             }
         }
 

@@ -242,7 +242,11 @@ struct SkyEvalCLI {
                 wsTask.resume()
                 let client = GeminiLiveClient(endpoint: savedCfg.liveProvider, credentialStore: store)
                 let setupText = try client.buildSetupPayloadJSON(
-                    systemInstruction: GeminiLiveClient.defaultSystemInstruction(mode: .guide)
+                    systemInstruction: GeminiLiveClient.defaultSystemInstruction(
+                        mode: .guide,
+                        uiLanguage: savedCfg.appLanguage.resolved(),
+                        voicePreference: savedCfg.voiceLanguagePreference
+                    )
                 )
                 try await wsTask.send(.string(setupText))
                 let reply = try await wsTask.receive()
@@ -254,6 +258,59 @@ struct SkyEvalCLI {
                     print("✓ Live WebSocket handshake reply: \(preview.prefix(200))")
                 @unknown default:
                     print("✓ Live WebSocket handshake received unknown frame")
+                }
+
+                if args.contains("--test-turn") {
+                    print("Sending real PCM16 audio chunk + text turn to '\(savedCfg.liveProvider.model)'...")
+                    let silencePCM = Data(repeating: 0, count: 3200)
+                    let audioPayload: [String: Any] = [
+                        "realtimeInput": [
+                            "mediaChunks": [
+                                [
+                                    "mimeType": "audio/pcm;rate=16000",
+                                    "data": silencePCM.base64EncodedString(),
+                                ],
+                            ],
+                        ],
+                    ]
+                    let audioText = String(data: try JSONSerialization.data(withJSONObject: audioPayload), encoding: .utf8)!
+                    try await wsTask.send(.string(audioText))
+
+                    let turnPayload: [String: Any] = [
+                        "clientContent": [
+                            "turns": [
+                                ["role": "user", "parts": [["text": "你好，请简短说一句收到"]]],
+                            ],
+                            "turnComplete": true,
+                        ],
+                    ]
+                    let turnText = String(data: try JSONSerialization.data(withJSONObject: turnPayload), encoding: .utf8)!
+                    try await wsTask.send(.string(turnText))
+
+                    var audioBytesReceived = 0
+                    var transcripts: [String] = []
+                    for _ in 0..<8 {
+                        let msg = try await wsTask.receive()
+                        let rawData: Data
+                        switch msg {
+                        case .string(let s): rawData = Data(s.utf8)
+                        case .data(let d): rawData = d
+                        @unknown default: continue
+                        }
+                        let preview = String(data: rawData, encoding: .utf8) ?? ""
+                        let parsed = GeminiLiveClient.parseServerMessage(rawData)
+                        for ev in parsed {
+                            switch ev {
+                            case .audioOutputPCM(let pcm): audioBytesReceived += pcm.count
+                            case .outputTranscript(let t, _): transcripts.append(t)
+                            default: break
+                            }
+                        }
+                        if preview.contains("\"turnComplete\"") {
+                            break
+                        }
+                    }
+                    print("✓ Live turn response OK: audioBytes=\(audioBytesReceived) transcripts=\(transcripts.joined())")
                 }
                 wsTask.cancel(with: .normalClosure, reason: nil)
             }
