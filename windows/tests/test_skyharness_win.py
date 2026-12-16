@@ -506,6 +506,120 @@ def test_doubao_binary_protocol_intent_router_and_config_roundtrip(tmp_path: Pat
     assert client.supports_native_vision is False
 
 
+def test_desktop_voice_intent_router_screen_inspection_queries() -> None:
+    from skyharness_win.worker.intent_router import DesktopVoiceIntentRouter
 
+    for query in ("我现在电脑上有什么东西？", "屏幕上写了什么", "当前窗口显示的是什么"):
+        routed = DesktopVoiceIntentRouter.route(query)
+        assert routed.kind == "dispatchWorker"
+        assert routed.text == query
+
+    greeting = DesktopVoiceIntentRouter.route("早上好")
+    assert greeting.kind == "none"
+
+
+@pytest.mark.asyncio
+async def test_worker_task_runner_immediate_stop_on_ambiguous_command() -> None:
+    class AmbiguousCommandProvider:
+        endpoint = ProviderEndpointConfig(ProviderKind.DOUBAO, "mock-seed")
+
+        def __init__(self) -> None:
+            self.observations: list[WorkerObservation] = []
+
+        async def plan_next_step(self, observation: WorkerObservation) -> WorkerStepResult:
+            self.observations.append(observation)
+            return WorkerStepResult(
+                thought="用户只说帮我打开，未指定应用",
+                action=None,
+                is_completed=False,
+                summary="你想打开哪个软件？",
+            )
+
+    runner = WorkerTaskRunner()
+    provider = AmbiguousCommandProvider()
+    executed: list[ControlAction] = []
+    geom = DisplayGeometry(1, ScreenRect(0, 0, 1920, 1080))
+
+    async def _observe() -> WorkerSnapshotBundle:
+        return WorkerSnapshotBundle(None, None, geom, desktop_context="Open Apps: 抖音, Safari")
+
+    async def _ctx(node: UIElementNode | None, intent: str) -> SafetyEvaluationContext:
+        return SafetyEvaluationContext(mode=OperatingMode.ACT, target_element=node, spoken_intent=intent)
+
+    async def _confirm(_a: ControlAction, _r: str, _c: HighRiskCategory) -> bool:
+        return False
+
+    async def _show(_item: AnnotationItem) -> None:
+        pass
+
+    async def _exec(action: ControlAction, _g: DisplayGeometry, _u: WindowSnapshot | None) -> None:
+        executed.append(action)
+
+    async def _progress(_u: object) -> None:
+        pass
+
+    env = WorkerEnvironment(_observe, _ctx, _confirm, _show, _exec, _progress)
+    outcome = await runner.run_task("帮我打开", provider, env, max_steps=5)
+    assert outcome.kind == "completed"
+    assert outcome.steps_executed == 0
+    assert outcome.summary == "你想打开哪个软件？"
+    assert len(provider.observations) == 1
+    assert provider.observations[0].desktop_context == "Open Apps: 抖音, Safari"
+    assert executed == []
+
+
+def test_worker_build_user_prompt_embeds_desktop_context() -> None:
+    obs = WorkerObservation(
+        goal="我现在电脑上有什么东西？",
+        step_index=1,
+        screenshot_jpeg=None,
+        display_geometry=DisplayGeometry(1, ScreenRect(0, 0, 1920, 1080)),
+        uia_snapshot=None,
+        desktop_context="Open Apps: 抖音, Safari",
+    )
+    prompt = WorkerResponseParser.build_user_prompt(obs)
+    assert "Desktop Context:" in prompt
+    assert "Open Apps: 抖音, Safari" in prompt
+
+
+def test_doubao_start_session_screen_guard_and_chat_tts_text_framing() -> None:
+    from skyharness_win.live.doubao_realtime import (
+        DoubaoBinaryProtocol,
+        DoubaoEventCode,
+        DoubaoRealtimeClient,
+    )
+
+    payload_bytes = DoubaoRealtimeClient().build_start_session_payload("test")
+    payload_text = payload_bytes.decode("utf-8")
+    assert "绝对禁止" in payload_text
+    assert "我看不到你的屏幕" in payload_text
+
+    parsed = json.loads(payload_text)
+    system_role = parsed["dialog"]["system_role"]
+    assert "test" in system_role
+    assert "绝对禁止" in system_role
+    assert "我看不到你的屏幕" in system_role
+
+    assert DoubaoEventCode.CHAT_TTS_TEXT == 500
+    tts_body = '{"start":true,"end":false,"content":"当前屏幕打开了抖音和 Safari。"}'.encode("utf-8")
+    tts_frame = DoubaoBinaryProtocol.encode_client_full_request(
+        DoubaoEventCode.CHAT_TTS_TEXT,
+        session_id="sess-win-tts-500",
+        payload_bytes=tts_body,
+    )
+    decoded = DoubaoBinaryProtocol.decode_server_frame(tts_frame)
+    assert decoded is not None
+    assert decoded.message_type == DoubaoBinaryProtocol.MSG_CLIENT_FULL
+    assert decoded.event_code == 500
+    assert decoded.event_code == DoubaoEventCode.CHAT_TTS_TEXT
+    assert decoded.session_or_connect_id == "sess-win-tts-500"
+    assert decoded.payload == tts_body
+
+    decoded_obj = json.loads(decoded.payload.decode("utf-8"))
+    assert decoded_obj == {
+        "start": True,
+        "end": False,
+        "content": "当前屏幕打开了抖音和 Safari。",
+    }
 
 

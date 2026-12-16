@@ -135,6 +135,8 @@ public final class SkyAppController: ObservableObject {
     private let inputExecutor: InputExecutor
     private var cancellables: Set<AnyCancellable> = []
 
+    private static let idleAutoSleepSeconds: TimeInterval = 180.0
+
     private var traceRecorder: TraceRecorder?
     private var liveClient: (any RealtimeSessionProvider)?
     private var liveEventTask: Task<Void, Never>?
@@ -142,6 +144,11 @@ public final class SkyAppController: ObservableObject {
     private var audioSendContinuation: AsyncStream<Data>.Continuation?
     private var videoStreamTask: Task<Void, Never>?
     private var workerTask: Task<Void, Never>?
+    private var activeWorkerRunID: UUID?
+    private var workspaceAppObserver: NSObjectProtocol?
+    private var idleWatchdogTask: Task<Void, Never>?
+    private var lastVoiceActivityAt = Date()
+    private var suppressLiveModelOutput = false
     private var latestGeometry: DisplayGeometry
     private var confirmationContinuation: CheckedContinuation<Bool, Never>?
     private var pendingUserTranscript: String = ""
@@ -316,6 +323,8 @@ public final class SkyAppController: ObservableObject {
         )
         self.liveClient = client
         self.isLiveSessionActive = true
+        self.suppressLiveModelOutput = false
+        self.markVoiceActivity()
         hudController.viewModel.language = resolvedLanguage
         hudController.viewModel.sessionState = .connecting
         hudController.viewModel.subtitle = t(.hudConnecting)
@@ -324,11 +333,7 @@ public final class SkyAppController: ObservableObject {
         liveEventTask = Task { [weak self] in
             guard let self else { return }
             do {
-                let instruction = GeminiLiveClient.defaultSystemInstruction(
-                    mode: self.config.operatingMode,
-                    uiLanguage: self.resolvedLanguage,
-                    voicePreference: self.config.voiceLanguagePreference
-                )
+                let instruction = self.buildEnrichedSystemInstruction()
                 try await client.connect(systemInstruction: instruction)
 
                 let initiallyMuted = self.config.voiceTriggerMode == .pushToTalk
@@ -350,7 +355,11 @@ public final class SkyAppController: ObservableObject {
 
                 if client.supportsNativeVision {
                     self.startVideoStream(to: client)
+                } else {
+                    self.startWorkspaceAppObserver(for: client)
                 }
+                self.markVoiceActivity()
+                self.startIdleWatchdog()
                 self.activeErrorBanner = nil
                 self.hudController.viewModel.sessionState = .listening
                 self.hudController.viewModel.subtitle = initiallyMuted
@@ -382,6 +391,10 @@ public final class SkyAppController: ObservableObject {
     }
 
     public func stopLiveSession() {
+        suppressLiveModelOutput = false
+        idleWatchdogTask?.cancel()
+        idleWatchdogTask = nil
+        stopWorkspaceAppObserver()
         flushTranscriptBuffers(userOnly: false)
         liveEventTask?.cancel()
         liveEventTask = nil
@@ -443,8 +456,158 @@ public final class SkyAppController: ObservableObject {
         }
     }
 
+    private func markVoiceActivity() {
+        lastVoiceActivityAt = Date()
+    }
+
+    private func startIdleWatchdog() {
+        idleWatchdogTask?.cancel()
+        idleWatchdogTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 15_000_000_000)
+                guard !Task.isCancelled, let self, self.isLiveSessionActive else { break }
+                let idleSeconds = Date().timeIntervalSince(self.lastVoiceActivityAt)
+                if idleSeconds >= Self.idleAutoSleepSeconds
+                    && !self.isWorkerRunning
+                    && self.activeConfirmation == nil {
+                    self.appendTimeline(
+                        .system,
+                        title: self.resolvedLanguage == .zhHans
+                            ? "语音已自动休眠（3 分钟无交互）"
+                            : "Voice Auto-Paused (3m Idle)",
+                        detail: self.resolvedLanguage == .zhHans
+                            ? "已省流挂起，按 ⌃Space 随时唤醒"
+                            : "Press ⌃Space anytime to resume"
+                    )
+                    self.appendLog("Voice auto-paused after \(Int(idleSeconds))s of inactivity.")
+                    self.stopLiveSession()
+                    break
+                }
+            }
+        }
+    }
+
+    private func startWorkspaceAppObserver(for client: any RealtimeSessionProvider) {
+        stopWorkspaceAppObserver()
+        workspaceAppObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.isLiveSessionActive else { return }
+                let enriched = self.buildEnrichedSystemInstruction()
+                await client.updateSystemContext(enriched)
+            }
+        }
+    }
+
+    private func stopWorkspaceAppObserver() {
+        if let token = workspaceAppObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(token)
+            workspaceAppObserver = nil
+        }
+    }
+
+    private func buildLiveDesktopDigest(axSnapshot: AXWindowSnapshot? = nil) -> String {
+        let excludedBundleIDs = Set(config.privacy.excludedBundleIDs.map { $0.lowercased() })
+        var seenApps = Set<String>()
+        var runningAppNames: [String] = []
+        for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular && !app.isTerminated {
+            if let bundleID = app.bundleIdentifier?.lowercased(), excludedBundleIDs.contains(bundleID) {
+                continue
+            }
+            if let name = app.localizedName?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !name.isEmpty,
+               seenApps.insert(name).inserted {
+                runningAppNames.append(name)
+            }
+        }
+
+        let frontmostApp = NSWorkspace.shared.frontmostApplication
+        let frontmostBundleLower = frontmostApp?.bundleIdentifier?.lowercased()
+        let isFrontmostExcluded = frontmostBundleLower.map { excludedBundleIDs.contains($0) } ?? false
+
+        let resolvedSnapshot: AXWindowSnapshot?
+        if isFrontmostExcluded {
+            resolvedSnapshot = nil
+        } else {
+            let candidate = axSnapshot ?? axInspector.captureFrontmostWindow(displayGeometry: latestGeometry)
+            if let snapshotBundle = candidate?.bundleIdentifier?.lowercased(),
+               excludedBundleIDs.contains(snapshotBundle) {
+                resolvedSnapshot = nil
+            } else {
+                resolvedSnapshot = candidate
+            }
+        }
+
+        var visibleLabels: [String] = []
+        if let root = resolvedSnapshot?.root {
+            let nonSecureNodes = root.flattened().filter { !$0.isSecureTextField }
+            let labeledNodes = nonSecureNodes.filter {
+                !($0.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    || !($0.descriptionText ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    || !($0.valuePreview ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            }
+            let candidates = labeledNodes.isEmpty ? nonSecureNodes : labeledNodes
+            var seenLabels = Set<String>()
+            for node in candidates {
+                let normalized = node.searchableLabel
+                    .components(separatedBy: .whitespacesAndNewlines)
+                    .filter { !$0.isEmpty }
+                    .joined(separator: " ")
+                guard !normalized.isEmpty else { continue }
+                let concise = normalized.count > 60 ? String(normalized.prefix(60)) + "…" : normalized
+                if seenLabels.insert(concise).inserted {
+                    visibleLabels.append(concise)
+                    if visibleLabels.count >= 15 {
+                        break
+                    }
+                }
+            }
+        }
+
+        let isZh = resolvedLanguage == .zhHans
+        var lines: [String] = []
+        let appsSummary = runningAppNames.isEmpty
+            ? (isZh ? "无" : "None")
+            : runningAppNames.joined(separator: isZh ? "、" : ", ")
+        lines.append(isZh ? "已打开应用: \(appsSummary)" : "Open Apps: \(appsSummary)")
+
+        if isFrontmostExcluded {
+            lines.append(isZh ? "前台窗口: [隐私规则已屏蔽]" : "Frontmost Window: [Excluded by privacy policy]")
+        } else if let snapshot = resolvedSnapshot {
+            let rawTitle = snapshot.windowTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let windowTitle = rawTitle.isEmpty ? (isZh ? "未命名窗口" : "Untitled") : rawTitle
+            lines.append(
+                isZh
+                    ? "前台窗口: \(snapshot.appName) — \"\(windowTitle)\""
+                    : "Frontmost Window: \(snapshot.appName) — \"\(windowTitle)\""
+            )
+            if !visibleLabels.isEmpty {
+                let joined = visibleLabels.joined(separator: " | ")
+                lines.append(isZh ? "可见界面元素: \(joined)" : "Visible Elements: \(joined)")
+            }
+        } else if let frontName = frontmostApp?.localizedName?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !frontName.isEmpty {
+            lines.append(isZh ? "前台应用: \(frontName)" : "Frontmost App: \(frontName)")
+        }
+
+        return lines.joined(separator: "\n")
+    }
+
+    private func buildEnrichedSystemInstruction() -> String {
+        let base = GeminiLiveClient.defaultSystemInstruction(
+            mode: config.operatingMode,
+            uiLanguage: resolvedLanguage,
+            voicePreference: config.voiceLanguagePreference
+        )
+        return "\(base)\n[实时桌面窗口快照]\n\(buildLiveDesktopDigest())"
+    }
+
     private func handlePushToTalk(isPressed: Bool) {
         guard isLiveSessionActive, config.voiceTriggerMode == .pushToTalk else { return }
+        markVoiceActivity()
         audioPipeline.setInputMuted(!isPressed)
         hudController.viewModel.subtitle = isPressed
             ? t(.hudSpeakingPTT)
@@ -478,10 +641,13 @@ public final class SkyAppController: ObservableObject {
             appendLog("Gemini Live server goAway received (timeLeft: \(desc)); preparing seamless reconnect.")
 
         case .audioOutputPCM(let pcm24k):
+            guard !suppressLiveModelOutput else { return }
+            markVoiceActivity()
             hudController.viewModel.sessionState = .speaking
             audioPipeline.enqueueOutputPCM24k(pcm24k)
 
         case .inputTranscript(let text, let isFinal):
+            markVoiceActivity()
             pendingUserTranscript += text
             hudController.viewModel.subtitle = "\(resolvedLanguage == .zhHans ? "你" : "You"): \(pendingUserTranscript)"
             await frameRefreshSignal.requestImmediateFrame()
@@ -494,6 +660,8 @@ public final class SkyAppController: ObservableObject {
             }
 
         case .outputTranscript(let text, let isFinal):
+            guard !suppressLiveModelOutput else { return }
+            markVoiceActivity()
             flushTranscriptBuffers(userOnly: true)
             pendingAITranscript += text
             hudController.viewModel.subtitle = pendingAITranscript
@@ -502,9 +670,14 @@ public final class SkyAppController: ObservableObject {
             }
 
         case .turnCompleted:
-            flushTranscriptBuffers(userOnly: false)
+            if suppressLiveModelOutput {
+                pendingAITranscript = ""
+            } else {
+                flushTranscriptBuffers(userOnly: false)
+            }
 
         case .interrupted:
+            suppressLiveModelOutput = false
             flushTranscriptBuffers(userOnly: false)
             audioPipeline.flushPlayback()
             hudController.viewModel.sessionState = .listening
@@ -546,6 +719,9 @@ public final class SkyAppController: ObservableObject {
             await workerRunner.steer(note)
             appendLog("Steered active worker task from voice: \(note)")
         case .dispatchWorker(let goal):
+            suppressLiveModelOutput = true
+            pendingAITranscript = ""
+            audioPipeline.flushPlayback()
             startWorkerTask(goal: goal, notifyClient: notifyClient)
         }
     }
@@ -706,7 +882,10 @@ public final class SkyAppController: ObservableObject {
         let trimmed = goal.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
+        markVoiceActivity()
         workerTask?.cancel()
+        let runID = UUID()
+        activeWorkerRunID = runID
         activeErrorBanner = nil
         isWorkerRunning = true
         if !hudVisible { toggleHUD() }
@@ -742,6 +921,9 @@ public final class SkyAppController: ObservableObject {
                 let ax = await MainActor.run {
                     self.axInspector.captureFrontmostWindow(displayGeometry: geometry)
                 }
+                let desktopDigest = await MainActor.run {
+                    self.buildLiveDesktopDigest(axSnapshot: ax)
+                }
                 if let recorder = await MainActor.run(body: { self.traceRecorder }) {
                     let frameFile = try? await recorder.saveFrameSnapshot(frame.jpegData)
                     _ = try? await recorder.record(
@@ -758,7 +940,12 @@ public final class SkyAppController: ObservableObject {
                         )
                     }
                 }
-                return WorkerSnapshotBundle(screenshotJPEG: frame.jpegData, axSnapshot: ax, displayGeometry: geometry)
+                return WorkerSnapshotBundle(
+                    screenshotJPEG: frame.jpegData,
+                    axSnapshot: ax,
+                    displayGeometry: geometry,
+                    desktopContext: desktopDigest
+                )
             },
             safetyContext: { [weak self] targetElement, intent in
                 guard let self else { return SafetyEvaluationContext(mode: .guide) }
@@ -824,11 +1011,15 @@ public final class SkyAppController: ObservableObject {
                 maxSteps: 10,
                 environment: env
             )
+            guard self.activeWorkerRunID == runID else { return }
             self.isWorkerRunning = false
+            self.markVoiceActivity()
             let summaryText: String
+            let spokenUpdate: String?
             switch outcome {
             case .completed(let summary, let steps):
                 summaryText = "Worker completed in \(steps) steps: \(summary)"
+                spokenUpdate = summary
                 self.activeErrorBanner = nil
                 self.appendTimeline(
                     .action,
@@ -840,6 +1031,7 @@ public final class SkyAppController: ObservableObject {
                 self.hudController.viewModel.subtitle = summary
             case .cancelled(let steps):
                 summaryText = "Worker cancelled after \(steps) steps."
+                spokenUpdate = nil
                 self.appendTimeline(
                     .system,
                     title: self.resolvedLanguage == .zhHans ? "后台任务已取消" : "Worker Cancelled",
@@ -847,6 +1039,9 @@ public final class SkyAppController: ObservableObject {
                 )
             case .reachedMaxSteps(let steps):
                 summaryText = "Worker stopped at max steps (\(steps))."
+                spokenUpdate = self.resolvedLanguage == .zhHans
+                    ? "已执行 \(steps) 步达到上限，已暂停操作。"
+                    : "Reached the \(steps)-step limit and paused."
                 self.appendTimeline(
                     .system,
                     title: self.resolvedLanguage == .zhHans ? "已达最大步数上限" : "Worker Reached Max Steps",
@@ -854,6 +1049,9 @@ public final class SkyAppController: ObservableObject {
                 )
             case .failed(let reason, let steps):
                 summaryText = "Worker failed at step \(steps): \(reason)"
+                spokenUpdate = self.resolvedLanguage == .zhHans
+                    ? "执行遇到问题：\(reason)"
+                    : "Task failed: \(reason)"
                 self.activeErrorBanner = reason
                 self.appendTimeline(
                     .error,
@@ -864,11 +1062,14 @@ public final class SkyAppController: ObservableObject {
                 )
                 self.hudController.viewModel.subtitle = reason
             }
+            self.suppressLiveModelOutput = false
             self.appendLog(summaryText)
             if self.isLiveSessionActive {
                 self.hudController.viewModel.sessionState = .listening
-                try? await notifyClient?.sendTextTurn("[Background Worker Update] \(summaryText)")
-            } else if !self.emergencyStopped {
+                if let spokenUpdate, !spokenUpdate.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    try? await notifyClient?.speakAssistantText(spokenUpdate)
+                }
+            } else if !self.emergencyStopped && !self.humanTakeoverActive {
                 self.hudController.viewModel.sessionState = .idle
             }
             self.refreshTraceSessions()
@@ -876,6 +1077,7 @@ public final class SkyAppController: ObservableObject {
     }
 
     public func cancelWorkerTask() {
+        suppressLiveModelOutput = false
         Task { await workerRunner.cancel() }
         workerTask?.cancel()
         workerTask = nil

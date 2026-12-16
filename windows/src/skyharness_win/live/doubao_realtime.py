@@ -292,11 +292,32 @@ class DoubaoRealtimeClient:
         )
         await self._ws.send(frame)
 
+    async def speak_assistant_text(self, text: str) -> None:
+        trimmed = text.strip()
+        if self._ws is None or not self._session_ready or not trimmed:
+            return
+        start_payload = json.dumps({"start": True, "end": False, "content": trimmed}, ensure_ascii=False).encode("utf-8")
+        end_payload = json.dumps({"start": False, "end": True, "content": ""}, ensure_ascii=False).encode("utf-8")
+        await self._ws.send(
+            DoubaoBinaryProtocol.encode_client_full_request(DoubaoEventCode.CHAT_TTS_TEXT, self._session_id, start_payload)
+        )
+        await self._ws.send(
+            DoubaoBinaryProtocol.encode_client_full_request(DoubaoEventCode.CHAT_TTS_TEXT, self._session_id, end_payload)
+        )
+        await self._queue.put(RealtimeSessionEvent(kind="outputTranscript", text=trimmed, is_final=True))
+
+    async def update_system_context(self, instruction: str) -> None:
+        self._system_instruction = instruction
+
     async def send_tool_response(self, response: RealtimeToolResponse) -> None:
         return
 
     def build_start_session_payload(self, system_instruction: str) -> bytes:
         speaker = (self.endpoint.speaker or "").strip() or DEFAULT_DOUBAO_SPEAKER
+        role_with_guard = (
+            f"{system_instruction}\n"
+            "【重要规则】你已接入 SkyHarness 实时屏幕感知与豆包视觉操作引擎，绝对禁止对用户说“我看不到你的屏幕”或“我是纯语音助手”。"
+        )
         payload = {
             "asr": {"extra": {"end_smooth_window_ms": 1200}},
             "tts": {
@@ -305,8 +326,8 @@ class DoubaoRealtimeClient:
             },
             "dialog": {
                 "bot_name": "SkyHarness",
-                "system_role": system_instruction,
-                "speaking_style": "语气自然简洁，像专业桌面助手一样直接回应，并在用户下达操作指令时简短确认。",
+                "system_role": role_with_guard,
+                "speaking_style": "语气自然简洁，像专业桌面助手一样直接回应。",
                 "extra": {"strict_audit": False, "input_mod": "audio"},
             },
         }
@@ -356,7 +377,13 @@ class DoubaoRealtimeClient:
             headers = dict(base_headers)
             headers["X-Api-Connect-Id"] = str(uuid.uuid4())
             try:
-                self._ws = await websockets.connect(url, additional_headers=headers, max_size=16 * 1024 * 1024)
+                self._ws = await websockets.connect(
+            url,
+            additional_headers=headers,
+            max_size=16 * 1024 * 1024,
+            ping_interval=15.0,
+            ping_timeout=20.0,
+        )
                 # Step 1: StartConnection
                 await self._ws.send(DoubaoBinaryProtocol.encode_client_full_request(DoubaoEventCode.START_CONNECTION))
                 raw_conn = await self._ws.recv()
@@ -405,7 +432,10 @@ class DoubaoRealtimeClient:
                 data = raw.encode("utf-8") if isinstance(raw, str) else raw
                 frame = DoubaoBinaryProtocol.decode_server_frame(data)
                 if frame is not None:
-                    await self._handle_frame(frame)
+                    reconnect_reason = await self._handle_frame(frame)
+                    if reconnect_reason and not self._user_disconnected:
+                        await self._attempt_reconnect(reconnect_reason)
+                        return
             if not self._user_disconnected:
                 await self._attempt_reconnect("WebSocket closed by server")
         except asyncio.CancelledError:
@@ -421,16 +451,18 @@ class DoubaoRealtimeClient:
                 return
             await self._attempt_reconnect(msg)
 
-    async def _handle_frame(self, frame: DoubaoDecodedFrame) -> None:
+    async def _handle_frame(self, frame: DoubaoDecodedFrame) -> str | None:
         if frame.message_type == DoubaoBinaryProtocol.MSG_SERVER_ERROR:
             detail = frame.payload.decode("utf-8", errors="replace")
-            await self._queue.put(RealtimeSessionEvent(kind="error", text=f"Doubao error: {detail}"))
-            return
+            if ReconnectBackoffPolicy.is_non_retryable_error(detail):
+                await self._queue.put(RealtimeSessionEvent(kind="error", text=f"Doubao auth error: {detail}"))
+                return None
+            return f"Server session reset ({detail})"
 
         if frame.message_type == DoubaoBinaryProtocol.MSG_SERVER_AUDIO or frame.event_code == DoubaoEventCode.TTS_RESPONSE:
             if frame.payload:
                 await self._queue.put(RealtimeSessionEvent(kind="audioOutputPCM", audio_pcm=frame.payload))
-            return
+            return None
 
         ev = frame.event_code
         if ev == DoubaoEventCode.ASR_INFO:
@@ -474,9 +506,16 @@ class DoubaoRealtimeClient:
                 pass
         elif ev in (DoubaoEventCode.CHAT_ENDED, DoubaoEventCode.TTS_ENDED):
             await self._queue.put(RealtimeSessionEvent(kind="turnCompleted"))
-        elif ev in (DoubaoEventCode.SESSION_FAILED, DoubaoEventCode.CONNECTION_FAILED):
-            detail = frame.payload.decode("utf-8", errors="replace")
-            await self._queue.put(RealtimeSessionEvent(kind="error", text=f"Doubao session failed: {detail}"))
+        elif ev in (
+            DoubaoEventCode.SESSION_FAILED,
+            DoubaoEventCode.CONNECTION_FAILED,
+            DoubaoEventCode.SESSION_FINISHED,
+            DoubaoEventCode.CONNECTION_FINISHED,
+        ):
+            if not self._user_disconnected:
+                detail = frame.payload.decode("utf-8", errors="replace")
+                return f"Session closed ({detail})"
+        return None
 
     async def _attempt_reconnect(self, reason: str) -> None:
         self._ws = None

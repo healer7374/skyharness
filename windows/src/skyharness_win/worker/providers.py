@@ -145,6 +145,8 @@ class WorkerResponseParser:
             lines.append("Previous steps:\n" + "\n".join(obs.previous_steps))
         if obs.steering_notes:
             lines.append("User mid-task steering:\n" + "\n".join(obs.steering_notes))
+        if obs.desktop_context:
+            lines.append(f"Desktop Context:\n{obs.desktop_context}")
         if obs.uia_snapshot is not None:
             snap = obs.uia_snapshot
             lines.append(
@@ -169,6 +171,9 @@ class WorkerResponseParser:
         lines.append(
             "Respond ONLY with valid JSON matching:\n"
             '{"thought":"...","isCompleted":false,"summary":null,"action":<one of the actions below or null when isCompleted=true>}\n'
+            "Rules:\n"
+            '1. If the goal is a question about what is on the screen/computer, set "isCompleted": true, "action": null, and write a concise natural spoken answer in "summary" (use Simplified Chinese when the goal is Chinese).\n'
+            '2. If the user request is incomplete/ambiguous (e.g. "帮我打开" without naming what to open), immediately set "isCompleted": true, "action": null, and ask a brief clarification question in "summary".\n'
             "Supported action formats:\n"
             '- Launch app: {"openApp":{"nameOrBundleID":"抖音"}}\n'
             '- Click UIA element: {"clickElement":{"elementID":"uia-1","fallbackPoint":{"x":500,"y":500},"targetHint":"..."}}\n'

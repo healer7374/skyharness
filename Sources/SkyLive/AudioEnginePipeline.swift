@@ -246,7 +246,18 @@ public final class VoiceAudioPipeline: @unchecked Sendable {
             let muted = self.inputMuted
             let isPlaying = self.pendingPlaybackBuffers > 0
             self.lock.unlock()
-            if muted { return }
+
+            let ratio = targetFormat.sampleRate / monoSourceFormat.sampleRate
+            let approxOutSamples = max(Int((Double(frameCount) * ratio).rounded()), 160)
+            let approxOutBytes = approxOutSamples * MemoryLayout<Int16>.size
+
+            // In Push-to-Talk standby, transmit zero-filled 16kHz silence frames so realtime
+            // servers (e.g. Doubao DialogAudioIdleTimeoutError 52000042) never drop idle streams.
+            if muted {
+                self.emitNormalizedLevelIfDue(0.0)
+                onInputPCM16(Data(count: approxOutBytes))
+                return
+            }
 
             // Downmix arbitrary N-channel Float32 hardware input (1ch / 2ch / 3ch MacBook Air / etc.) to mono Float32.
             guard let srcChannels = buffer.floatChannelData,
@@ -274,10 +285,13 @@ public final class VoiceAudioPipeline: @unchecked Sendable {
                 self.lock.lock()
                 let allow = self.echoGate.shouldTransmitInput(micRMS: micRMS, at: now, isOutputPlaying: isPlaying)
                 self.lock.unlock()
-                if !allow { return }
+                if !allow {
+                    // Suppress speaker echo while keeping upstream 16kHz PCM heartbeat alive with silence.
+                    onInputPCM16(Data(count: approxOutBytes))
+                    return
+                }
             }
 
-            let ratio = targetFormat.sampleRate / monoSourceFormat.sampleRate
             let frameCapacity = AVAudioFrameCount(max(Double(frameCount) * ratio + 16.0, 16.0))
             guard let outBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: frameCapacity) else {
                 return

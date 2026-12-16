@@ -714,4 +714,125 @@ struct SkyHarnessTests {
         #expect(live.providerKind == .doubao)
         #expect(live.supportsNativeVision == false)
     }
+
+    @Test("DesktopVoiceIntentRouter routes screen inspection and computer content queries to Worker while keeping greetings on Live")
+    func desktopVoiceIntentScreenInspectionQueries() {
+        let queries = [
+            "我现在电脑上有什么东西？",
+            "屏幕上写了什么",
+            "当前窗口显示的是什么",
+        ]
+        for query in queries {
+            #expect(
+                DesktopVoiceIntentRouter.route(
+                    utterance: query,
+                    isAwaitingConfirmation: false,
+                    isWorkerRunning: false
+                ) == .dispatchWorker(query)
+            )
+        }
+        #expect(
+            DesktopVoiceIntentRouter.route(
+                utterance: "早上好",
+                isAwaitingConfirmation: false,
+                isWorkerRunning: false
+            ) == .none
+        )
+    }
+
+    @Test("WorkerTaskRunner stops immediately in 1 call when provider returns action == nil and isCompleted == false")
+    func workerTaskRunnerImmediateStopOnAmbiguousCommand() async {
+        let runner = WorkerTaskRunner()
+        let recorder = ActionRecorder()
+        let provider = ScriptedWorkerProvider(steps: [
+            WorkerStepResult(
+                thought: "用户只说帮我打开，未指定应用",
+                action: nil,
+                isCompleted: false,
+                summary: "你想打开哪个软件？"
+            ),
+        ])
+
+        let geom = DisplayGeometry(displayID: 1, globalFrame: ScreenRect(x: 0, y: 0, width: 1440, height: 900))
+        let env = WorkerEnvironment(
+            observe: {
+                WorkerSnapshotBundle(
+                    screenshotJPEG: nil,
+                    axSnapshot: nil,
+                    displayGeometry: geom,
+                    desktopContext: "Open Apps: 抖音, Safari"
+                )
+            },
+            safetyContext: { target, intent in
+                SafetyEvaluationContext(mode: .act, targetElement: target, spokenIntent: intent)
+            },
+            requestConfirmation: { _, _, _ in false },
+            showAnnotation: { item in
+                await recorder.recordAnnotation(item)
+            },
+            executeAction: { action, _, _ in
+                await recorder.recordExecution(action)
+            },
+            onProgress: { _ in }
+        )
+
+        let outcome = await runner.runTask(goal: "帮我打开", provider: provider, maxSteps: 5, environment: env)
+        #expect(outcome == .completed(summary: "你想打开哪个软件？", stepsExecuted: 0))
+
+        let observations = await provider.receivedObservations
+        #expect(observations.count == 1)
+        #expect(observations[0].desktopContext == "Open Apps: 抖音, Safari")
+
+        let executed = await recorder.executed
+        #expect(executed.isEmpty)
+    }
+
+    @Test("WorkerResponseParser.buildUserPrompt embeds desktopContext when provided")
+    func workerPromptEmbedsDesktopContext() {
+        let obs = WorkerObservation(
+            goal: "我现在电脑上有什么东西？",
+            stepIndex: 1,
+            screenshotJPEG: nil,
+            displayGeometry: DisplayGeometry(displayID: 1, globalFrame: ScreenRect(x: 0, y: 0, width: 1440, height: 900)),
+            axSnapshot: nil,
+            desktopContext: "Open Apps: 抖音, Safari"
+        )
+        let prompt = WorkerResponseParser.buildUserPrompt(for: obs)
+        #expect(prompt.contains("Desktop Context:"))
+        #expect(prompt.contains("Open Apps: 抖音, Safari"))
+    }
+
+    @Test("Doubao StartSession payload includes screen-awareness guard and DoubaoBinaryProtocol round-trips ChatTTSText (500)")
+    func doubaoScreenAwarenessGuardAndChatTTSTextFraming() throws {
+        let startPayloadData = try DoubaoRealtimeClient().buildStartSessionPayload(systemInstruction: "test")
+        let startPayloadText = try #require(String(data: startPayloadData, encoding: .utf8))
+        #expect(startPayloadText.contains("绝对禁止"))
+        #expect(startPayloadText.contains("我看不到你的屏幕"))
+
+        let root = try #require(JSONSerialization.jsonObject(with: startPayloadData) as? [String: Any])
+        let dialog = try #require(root["dialog"] as? [String: Any])
+        let systemRole = try #require(dialog["system_role"] as? String)
+        #expect(systemRole.contains("test"))
+        #expect(systemRole.contains("绝对禁止"))
+        #expect(systemRole.contains("我看不到你的屏幕"))
+
+        #expect(DoubaoEventCode.chatTTSText.rawValue == 500)
+        let ttsJSON = Data(#"{"start":true,"end":false,"content":"当前屏幕打开了抖音和 Safari。"}"#.utf8)
+        let ttsFrame = DoubaoBinaryProtocol.encodeClientFullRequest(
+            event: .chatTTSText,
+            sessionID: "sess-tts-500",
+            payloadData: ttsJSON
+        )
+        let decoded = try #require(DoubaoBinaryProtocol.decodeServerFrame(ttsFrame))
+        #expect(decoded.messageType == DoubaoBinaryProtocol.msgTypeClientFull)
+        #expect(decoded.eventCode == 500)
+        #expect(decoded.eventCode == DoubaoEventCode.chatTTSText.rawValue)
+        #expect(decoded.sessionOrConnectID == "sess-tts-500")
+        #expect(decoded.payload == ttsJSON)
+
+        let decodedJSON = try #require(JSONSerialization.jsonObject(with: decoded.payload) as? [String: Any])
+        #expect(decodedJSON["start"] as? Bool == true)
+        #expect(decodedJSON["end"] as? Bool == false)
+        #expect(decodedJSON["content"] as? String == "当前屏幕打开了抖音和 Safari。")
+    }
 }

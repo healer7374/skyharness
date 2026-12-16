@@ -31,6 +31,7 @@ class WorkerSnapshotBundle:
     screenshot_jpeg: bytes | None
     uia_snapshot: WindowSnapshot | None
     display_geometry: DisplayGeometry
+    desktop_context: str | None = None
 
 
 @dataclass(frozen=True)
@@ -117,6 +118,7 @@ class WorkerTaskRunner:
                     uia_snapshot=snap.uia_snapshot,
                     previous_steps=list(previous_steps),
                     steering_notes=steering,
+                    desktop_context=snap.desktop_context,
                 )
                 step = await provider.plan_next_step(obs)
                 if environment.trace_recorder:
@@ -126,17 +128,14 @@ class WorkerTaskRunner:
                         latency_ms=step.latency_ms,
                     )
 
-                if step.is_completed:
-                    summary = step.summary or step.thought or "Task completed."
+                if step.is_completed or step.action is None:
+                    summary = (step.summary or "").strip() or step.thought.strip() or "任务已完成。"
                     await environment.on_progress(
                         WorkerProgressUpdate(TaskRunState.COMPLETED, step_idx, summary)
                     )
                     return WorkerTaskOutcome(kind="completed", steps_executed=steps_executed, summary=summary)
 
                 action = step.action
-                if action is None:
-                    previous_steps.append(f"Step {step_idx}: No action emitted ({step.thought})")
-                    continue
 
                 if await self._is_cancelled():
                     return WorkerTaskOutcome(kind="cancelled", steps_executed=steps_executed)

@@ -54,12 +54,18 @@ public protocol RealtimeSessionProvider: Sendable {
     func sendVideoFrameJPEG(_ jpegData: Data) async throws
     func sendActivitySignal(active: Bool) async throws
     func sendTextTurn(_ text: String) async throws
+    func speakAssistantText(_ text: String) async throws
+    func updateSystemContext(_ instruction: String) async
     func sendToolResponse(_ response: RealtimeToolResponse) async throws
 }
 
 public extension RealtimeSessionProvider {
     var supportsNativeVision: Bool { true }
     func sendActivitySignal(active: Bool) async throws {}
+    func speakAssistantText(_ text: String) async throws {
+        try await sendTextTurn("[Background Worker Update] \(text)")
+    }
+    func updateSystemContext(_ instruction: String) async {}
 }
 
 // MARK: - Worker Back-End Protocol (Slow Path)
@@ -70,6 +76,7 @@ public struct WorkerObservation: Sendable {
     public var screenshotJPEG: Data?
     public var displayGeometry: DisplayGeometry
     public var axSnapshot: AXWindowSnapshot?
+    public var desktopContext: String?
     public var previousSteps: [String]
     public var steeringNotes: [String]
 
@@ -79,6 +86,7 @@ public struct WorkerObservation: Sendable {
         screenshotJPEG: Data?,
         displayGeometry: DisplayGeometry,
         axSnapshot: AXWindowSnapshot?,
+        desktopContext: String? = nil,
         previousSteps: [String] = [],
         steeringNotes: [String] = []
     ) {
@@ -87,6 +95,7 @@ public struct WorkerObservation: Sendable {
         self.screenshotJPEG = screenshotJPEG
         self.displayGeometry = displayGeometry
         self.axSnapshot = axSnapshot
+        self.desktopContext = desktopContext
         self.previousSteps = previousSteps
         self.steeringNotes = steeringNotes
     }

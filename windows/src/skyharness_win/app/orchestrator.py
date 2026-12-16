@@ -34,7 +34,9 @@ from ..core.models import (
     RealtimeSessionEvent,
     RealtimeToolCall,
     RealtimeToolResponse,
+    UIElementNode,
     VoiceTriggerMode,
+    WindowSnapshot,
 )
 from ..core.safety import HighRiskCategory, SafetyEvaluationContext, SafetyPolicyEngine
 from ..live.audio_pipeline import VoiceAudioPipeline
@@ -66,6 +68,9 @@ class UIEventCallbacks:
 class SkyWindowsOrchestrator:
     """Async controller bridging Gemini Live, Audio, Privacy Screen Capture, Windows UIA,
     Win32 SendInput, Safety Policy, Background Worker, and Trace Recording."""
+
+    IDLE_AUTO_SLEEP_SECONDS: float = 180.0
+    IDLE_WATCHDOG_INTERVAL_SECONDS: float = 15.0
 
     def __init__(self, loop: asyncio.AbstractEventLoop, callbacks: UIEventCallbacks) -> None:
         self.loop = loop
@@ -111,7 +116,10 @@ class SkyWindowsOrchestrator:
         self._audio_queue: asyncio.Queue[bytes] | None = None
         self._video_task: asyncio.Task[None] | None = None
         self._worker_task: asyncio.Task[None] | None = None
+        self._idle_watchdog_task: asyncio.Task[None] | None = None
         self._pending_confirm_future: asyncio.Future[bool] | None = None
+        self._suppress_live_output: bool = False
+        self._last_voice_activity: float = time.monotonic()
         self._latest_geometry = DisplayGeometry(1, ScreenRect(0, 0, 1920, 1080), 1.0)
         self._virtual_desktop = ScreenRect(0, 0, 1920, 1080)
 
@@ -148,6 +156,134 @@ class SkyWindowsOrchestrator:
     def stop_monitors(self) -> None:
         self.hotkey_monitor.stop()
 
+    def _mark_voice_activity(self) -> None:
+        self._last_voice_activity = time.monotonic()
+
+    def _is_excluded_process(self, process_name: str | None) -> bool:
+        if not process_name:
+            return False
+        low = process_name.strip().lower()
+        if not low:
+            return False
+        stem = low[:-4] if low.endswith(".exe") else low
+        for raw in self.config.privacy.excluded_processes:
+            ex = raw.strip().lower()
+            if not ex:
+                continue
+            ex_stem = ex[:-4] if ex.endswith(".exe") else ex
+            if low == ex or stem == ex_stem:
+                return True
+        return False
+
+    @classmethod
+    def _collect_non_password_uia_labels(cls, root: UIElementNode | None, limit: int = 15) -> list[str]:
+        if root is None or limit <= 0:
+            return []
+        labels: list[str] = []
+        seen: set[str] = set()
+
+        def _visit(node: UIElementNode) -> None:
+            if len(labels) >= limit or node.is_password:
+                return
+            name = (node.name or "").strip()
+            val = (node.value_preview or "").strip()
+            auto_id = (node.automation_id or "").strip()
+            raw_label = ""
+            if name and val and val != name:
+                raw_label = f"{name}: {val}"
+            elif name:
+                raw_label = name
+            elif val:
+                raw_label = val
+            elif auto_id:
+                raw_label = auto_id
+            cleaned = " ".join(raw_label.split())
+            if cleaned:
+                if len(cleaned) > 60:
+                    cleaned = cleaned[:60] + "…"
+                if cleaned not in seen:
+                    seen.add(cleaned)
+                    labels.append(cleaned)
+            for child in node.children:
+                if len(labels) >= limit:
+                    return
+                _visit(child)
+
+        _visit(root)
+        return labels
+
+    def _build_live_desktop_digest(
+        self,
+        uia_snapshot: WindowSnapshot | None = None,
+        *,
+        capture_if_missing: bool = True,
+    ) -> str:
+        _, fg_proc = get_foreground_process_info()
+        if self._is_excluded_process(fg_proc):
+            return "前台窗口受隐私保护已屏蔽 (Protected foreground window masked)"
+
+        snap = uia_snapshot
+        if snap is None and capture_if_missing:
+            snap = self.uia_inspector.capture_frontmost_window(self._latest_geometry)
+
+        if snap is not None and (
+            self._is_excluded_process(snap.process_name) or self._is_excluded_process(snap.app_name)
+        ):
+            return "前台窗口受隐私保护已屏蔽 (Protected foreground window masked)"
+
+        parts: list[str] = []
+        if snap is not None:
+            proc_tag = snap.process_name or fg_proc
+            app_desc = (
+                f"{snap.app_name} ({proc_tag})"
+                if proc_tag and proc_tag.lower() != snap.app_name.lower()
+                else snap.app_name
+            )
+            title = (snap.window_title or "").strip() or "Untitled"
+            parts.append(f"前台窗口: {app_desc} — {title}")
+            labels = self._collect_non_password_uia_labels(snap.root, limit=15)
+            if labels:
+                parts.append("可见控件: " + " | ".join(labels))
+        elif fg_proc:
+            parts.append(f"前台进程: {fg_proc}")
+
+        return "\n".join(parts) if parts else "当前未获取到活动窗口控件摘要 (No foreground UIA snapshot available)"
+
+    def _build_enriched_system_instruction(
+        self,
+        uia_snapshot: WindowSnapshot | None = None,
+        *,
+        desktop_digest: str | None = None,
+    ) -> str:
+        base = GeminiLiveClient.default_system_instruction(
+            self.config.operating_mode,
+            ui_language=self.resolved_language,
+            voice_preference=self.config.voice_language_preference,
+        )
+        digest = (
+            desktop_digest
+            if desktop_digest is not None
+            else self._build_live_desktop_digest(uia_snapshot)
+        )
+        return f"{base}\n[实时桌面窗口快照]\n{digest}"
+
+    async def _idle_watchdog_loop(self) -> None:
+        try:
+            while self.is_live_active:
+                await asyncio.sleep(self.IDLE_WATCHDOG_INTERVAL_SECONDS)
+                if not self.is_live_active:
+                    return
+                if (
+                    (time.monotonic() - self._last_voice_activity) >= self.IDLE_AUTO_SLEEP_SECONDS
+                    and not self.is_worker_running
+                    and self._pending_confirm_future is None
+                ):
+                    self.callbacks.on_log("Voice auto-paused after 3 minutes of inactivity.")
+                    await self.stop_live_session()
+                    return
+        except asyncio.CancelledError:
+            return
+
     # MARK: - Live Session
 
     async def toggle_live_session(self) -> None:
@@ -161,20 +297,23 @@ class SkyWindowsOrchestrator:
             return
         self.emergency_stopped = False
         self.human_takeover_active = False
+        self._suppress_live_output = False
+        self._mark_voice_activity()
         self.is_live_active = True
         self._update_hud(LiveSessionState.CONNECTING, self.t("hud_connecting"))
 
         client = RealtimeSessionFactory.make_provider(self.config.live_provider, self.credentials)
         self._live_client = client
 
+        if self._idle_watchdog_task:
+            self._idle_watchdog_task.cancel()
+        self._idle_watchdog_task = asyncio.create_task(self._idle_watchdog_loop())
+
         async def _run() -> None:
             try:
-                instruction = GeminiLiveClient.default_system_instruction(
-                    self.config.operating_mode,
-                    ui_language=self.resolved_language,
-                    voice_preference=self.config.voice_language_preference,
-                )
+                instruction = await asyncio.to_thread(self._build_enriched_system_instruction)
                 await client.connect(instruction)
+                self._mark_voice_activity()
 
                 initially_muted = self.config.voice_trigger_mode == VoiceTriggerMode.PUSH_TO_TALK
                 audio_q: asyncio.Queue[bytes] = asyncio.Queue(maxsize=24)
@@ -228,6 +367,12 @@ class SkyWindowsOrchestrator:
         self._live_task = asyncio.create_task(_run())
 
     async def stop_live_session(self) -> None:
+        self._suppress_live_output = False
+        current = asyncio.current_task()
+        if self._idle_watchdog_task:
+            if self._idle_watchdog_task is not current:
+                self._idle_watchdog_task.cancel()
+            self._idle_watchdog_task = None
         if self._audio_send_task:
             self._audio_send_task.cancel()
             self._audio_send_task = None
@@ -236,16 +381,18 @@ class SkyWindowsOrchestrator:
             self._video_task.cancel()
             self._video_task = None
         if self._live_task:
-            self._live_task.cancel()
+            if self._live_task is not current:
+                self._live_task.cancel()
             self._live_task = None
         self.audio.stop()
         if self._live_client:
             await self._live_client.disconnect()
             self._live_client = None
+        was_active = self.is_live_active
         self.is_live_active = False
         if not self.emergency_stopped and not self.human_takeover_active:
             self._update_hud(LiveSessionState.IDLE, self.t("hud_ready"))
-        if self.trace_recorder:
+        if was_active and self.trace_recorder:
             self.trace_recorder.record("sessionEnded", "Live session stopped")
             self.callbacks.on_traces_changed()
 
@@ -295,6 +442,7 @@ class SkyWindowsOrchestrator:
     async def handle_push_to_talk(self, pressed: bool) -> None:
         if not self.is_live_active or self.config.voice_trigger_mode != VoiceTriggerMode.PUSH_TO_TALK:
             return
+        self._mark_voice_activity()
         self.audio.set_input_muted(not pressed)
         if pressed:
             await self.frame_refresh_signal.request_immediate_frame()
@@ -321,9 +469,13 @@ class SkyWindowsOrchestrator:
         elif event.kind == "serverGoAway":
             self.callbacks.on_log("Gemini Live server goAway received; preparing seamless reconnect.")
         elif event.kind == "audioOutputPCM" and event.audio_pcm:
+            if self._suppress_live_output:
+                return
+            self._mark_voice_activity()
             self._update_hud(LiveSessionState.SPEAKING, "Speaking...")
             self.audio.enqueue_output_pcm24k(event.audio_pcm)
         elif event.kind == "inputTranscript" and event.text:
+            self._mark_voice_activity()
             self._update_hud(LiveSessionState.LISTENING, f"You: {event.text}")
             await self.frame_refresh_signal.request_immediate_frame()
             if event.is_final:
@@ -332,15 +484,21 @@ class SkyWindowsOrchestrator:
                 if not client.supports_native_vision:
                     await self._route_spoken_intent(event.text, client)
         elif event.kind == "outputTranscript" and event.text:
+            if self._suppress_live_output:
+                return
+            self._mark_voice_activity()
             self._update_hud(LiveSessionState.SPEAKING, event.text)
             if event.is_final and self.trace_recorder:
                 self.trace_recorder.record("transcript", f"AI: {event.text}")
         elif event.kind == "interrupted":
+            self._suppress_live_output = False
+            self._mark_voice_activity()
             self.audio.flush_playback()
             self._update_hud(LiveSessionState.LISTENING, self.t("hud_interrupted"))
             await self.frame_refresh_signal.request_immediate_frame()
             self.callbacks.on_log("Voice barge-in detected; flushed audio playback.")
         elif event.kind == "toolCallRequested" and event.tool_call:
+            self._mark_voice_activity()
             await self._handle_tool_call(event.tool_call, client)
         elif event.kind == "error" and event.text:
             self.callbacks.on_log(f"Live error: {event.text}")
@@ -362,6 +520,8 @@ class SkyWindowsOrchestrator:
         elif intent.kind == "steerWorker" and intent.text:
             await self.worker_runner.steer(intent.text)
         elif intent.kind == "dispatchWorker" and intent.text:
+            self._suppress_live_output = True
+            self.audio.flush_playback()
             await self.start_worker_task(intent.text, notify_client=client)
 
     async def _handle_tool_call(
@@ -460,6 +620,35 @@ class SkyWindowsOrchestrator:
 
     # MARK: - Background Worker
 
+    def _format_worker_spoken_outcome(
+        self,
+        outcome_kind: str,
+        steps_executed: int,
+        summary: str | None,
+        reason: str | None,
+    ) -> str | None:
+        if outcome_kind == "cancelled":
+            return None
+        is_zh = (
+            self.resolved_language == ResolvedLanguage.ZH_HANS
+            or self.config.voice_language_preference == VoiceLanguagePreference.ZH_HANS
+        )
+        if outcome_kind == "completed":
+            clean_summary = (summary or "").strip()
+            if clean_summary:
+                return clean_summary
+            return "任务已完成。" if is_zh else "Task completed."
+        if outcome_kind == "failed":
+            clean_reason = (reason or "").strip() or ("未知错误" if is_zh else "Unknown error")
+            return f"执行遇到问题：{clean_reason}" if is_zh else f"Task failed: {clean_reason}"
+        if outcome_kind == "reachedMaxSteps":
+            return (
+                f"已执行 {steps_executed} 步，达到步数上限。"
+                if is_zh
+                else f"Reached the maximum of {steps_executed} steps."
+            )
+        return None
+
     async def start_worker_task(
         self, goal: str, notify_client: GeminiLiveClient | DoubaoRealtimeClient | None = None
     ) -> None:
@@ -467,6 +656,7 @@ class SkyWindowsOrchestrator:
             self._worker_task.cancel()
         if self.callbacks.on_error_banner:
             self.callbacks.on_error_banner(None)
+        self._mark_voice_activity()
         self.is_worker_running = True
         provider = WorkerProviderFactory.make_provider(self.config.worker_provider, self.credentials)
         self._update_hud(LiveSessionState.RUNNING_WORKER_TASK, f"Worker: {goal}")
@@ -474,7 +664,17 @@ class SkyWindowsOrchestrator:
         async def _observe() -> WorkerSnapshotBundle:
             frame = await self.capture_service.capture_frame(self.config.privacy)
             self._latest_geometry = frame.metadata.display_geometry
-            uia = await asyncio.to_thread(self.uia_inspector.capture_frontmost_window, self._latest_geometry)
+            _, fg_proc = get_foreground_process_info()
+            uia = (
+                None
+                if self._is_excluded_process(fg_proc)
+                else await asyncio.to_thread(self.uia_inspector.capture_frontmost_window, self._latest_geometry)
+            )
+            desktop_digest = self._build_live_desktop_digest(uia, capture_if_missing=False)
+            if self._live_client and not self._live_client.supports_native_vision:
+                await self._live_client.update_system_context(
+                    self._build_enriched_system_instruction(desktop_digest=desktop_digest)
+                )
             if self.trace_recorder:
                 f_name = self.trace_recorder.save_frame_snapshot(frame.jpeg_bytes)
                 self.trace_recorder.record("screenCaptured", "Worker frame", snapshot_file_name=f_name)
@@ -483,7 +683,12 @@ class SkyWindowsOrchestrator:
                     self.trace_recorder.record(
                         "axCaptured", f"UIA: {uia.app_name} ({uia.total_node_count} nodes)", snapshot_file_name=a_name
                     )
-            return WorkerSnapshotBundle(frame.jpeg_bytes, uia, self._latest_geometry)
+            return WorkerSnapshotBundle(
+                frame.jpeg_bytes,
+                uia,
+                self._latest_geometry,
+                desktop_context=desktop_digest,
+            )
 
         async def _safety_ctx(target_node, intent):  # type: ignore[no-untyped-def]
             _, proc_name = get_foreground_process_info()
@@ -519,23 +724,38 @@ class SkyWindowsOrchestrator:
         )
 
         async def _run() -> None:
-            outcome = await self.worker_runner.run_task(goal, provider, env, max_steps=10)
+            try:
+                outcome = await self.worker_runner.run_task(goal, provider, env, max_steps=10)
+            except asyncio.CancelledError:
+                return
             self.is_worker_running = False
+            self._suppress_live_output = False
+            self._mark_voice_activity()
             msg = f"Worker {outcome.kind} ({outcome.steps_executed} steps): {outcome.summary or outcome.reason or ''}"
             self.callbacks.on_log(msg)
             if outcome.kind == "failed" and self.callbacks.on_error_banner:
                 self.callbacks.on_error_banner(outcome.reason or msg)
-            if notify_client and self.is_live_active:
-                await notify_client.send_text_turn(f"[Background Worker Update] {msg}")
             self._update_hud(
                 LiveSessionState.LISTENING if self.is_live_active else LiveSessionState.IDLE,
-                msg,
+                (outcome.summary or "").strip() or msg,
             )
+            spoken_text = self._format_worker_spoken_outcome(
+                outcome.kind,
+                outcome.steps_executed,
+                outcome.summary,
+                outcome.reason,
+            )
+            if spoken_text and notify_client and self.is_live_active:
+                try:
+                    await notify_client.speak_assistant_text(spoken_text)
+                except Exception as exc:
+                    self.callbacks.on_log(f"Failed to broadcast worker result: {exc}")
             self.callbacks.on_traces_changed()
 
         self._worker_task = asyncio.create_task(_run())
 
     async def cancel_worker_task(self) -> None:
+        self._suppress_live_output = False
         await self.worker_runner.cancel()
         if self._worker_task:
             self._worker_task.cancel()

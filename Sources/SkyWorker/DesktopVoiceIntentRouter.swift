@@ -29,11 +29,18 @@ public enum DesktopVoiceIntentRouter {
     ]
 
     private static let desktopActionPrefixesAndKeywords: [String] = [
-        "打开", "启动", "关闭", "关掉", "退出", "切换", "点击", "点一下", "双击", "右键",
-        "输入", "打字", "粘贴", "搜索", "搜一下", "查一下", "滚动", "上滑", "下滑", "翻页",
-        "截屏", "截图", "看看屏幕", "屏幕上", "帮我", "给我", "高亮", "指一下", "找到", "发消息", "发邮件",
+        // Desktop & app operations
+        "打开", "启动", "关闭", "关掉", "退出", "最小化", "切换", "点击", "点一下", "按一下", "双击", "右键",
+        "输入", "打字", "写一段", "粘贴", "复制", "搜索", "搜一下", "查一下", "滚动", "往上", "往下", "上滑", "下滑", "翻页",
+        "播放", "暂停", "下一首", "上一首", "返回", "刷新", "帮我", "给我", "高亮", "指一下", "找到", "发消息", "发邮件",
+        // Screen & computer visual inspection queries
+        "电脑上", "桌面上", "屏幕上", "画面", "当前窗口", "窗口里", "界面", "打开了什么", "有什么东西", "开的什么",
+        "看到什么", "看见什么", "能看到", "能看见", "看得见", "写了什么", "显示什么", "显示的是什么", "内容是什么",
+        "这是什么", "这个页面", "报错", "读一下", "念一下", "看一下", "看看", "总结一下", "截屏", "截图",
+        // English equivalents
         "open ", "launch ", "click ", "type ", "search ", "scroll ", "close ", "switch to ",
-        "what's on my screen", "on my screen", "highlight ", "show me where",
+        "what's on my screen", "what is on my screen", "on my screen", "on my computer", "can you see",
+        "what window", "highlight ", "show me where",
     ]
 
     public static func route(

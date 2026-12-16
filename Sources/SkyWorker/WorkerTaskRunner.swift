@@ -20,15 +20,18 @@ public struct WorkerSnapshotBundle: Sendable {
     public var screenshotJPEG: Data?
     public var axSnapshot: AXWindowSnapshot?
     public var displayGeometry: DisplayGeometry
+    public var desktopContext: String?
 
     public init(
         screenshotJPEG: Data?,
         axSnapshot: AXWindowSnapshot?,
-        displayGeometry: DisplayGeometry
+        displayGeometry: DisplayGeometry,
+        desktopContext: String? = nil
     ) {
         self.screenshotJPEG = screenshotJPEG
         self.axSnapshot = axSnapshot
         self.displayGeometry = displayGeometry
+        self.desktopContext = desktopContext
     }
 }
 
@@ -145,6 +148,7 @@ public actor WorkerTaskRunner {
                     screenshotJPEG: snapshot.screenshotJPEG,
                     displayGeometry: snapshot.displayGeometry,
                     axSnapshot: snapshot.axSnapshot,
+                    desktopContext: snapshot.desktopContext,
                     previousSteps: previousSteps,
                     steeringNotes: steering
                 )
@@ -156,17 +160,17 @@ public actor WorkerTaskRunner {
                     latencyMs: step.latencyMs
                 )
 
-                if step.isCompleted {
-                    let summary = step.summary ?? (step.thought.isEmpty ? "Task completed." : step.thought)
+                if step.isCompleted || step.action == nil {
+                    let rawSummary = (step.summary?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+                        ?? (step.thought.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "任务已完成。" : step.thought)
                     await environment.onProgress(
-                        WorkerProgressUpdate(state: .completed, stepIndex: stepIndex, message: summary)
+                        WorkerProgressUpdate(state: .completed, stepIndex: stepIndex, message: rawSummary)
                     )
-                    return .completed(summary: summary, stepsExecuted: stepsExecuted)
+                    return .completed(summary: rawSummary, stepsExecuted: stepsExecuted)
                 }
 
                 guard let action = step.action else {
-                    previousSteps.append("Step \(stepIndex): No action emitted (\(step.thought))")
-                    continue
+                    break
                 }
 
                 if isCancelled || Task.isCancelled {

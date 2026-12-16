@@ -130,6 +130,8 @@ class VoiceAudioPipeline:
             now = time.monotonic()
             with self._lock:
                 if self._input_muted:
+                    self._emit_level_if_due(0.0, now)
+                    on_input_pcm16(b"\x00" * len(raw))
                     return
                 is_playing = bool(self._play_chunks)
                 allowed = self._echo_gate.should_transmit_input(raw, timestamp=now, is_output_playing=is_playing)
@@ -138,6 +140,8 @@ class VoiceAudioPipeline:
                 boosted = min(1.0, (rms * 4.5) ** 0.75)
                 self._emit_level_if_due(boosted, now)
                 on_input_pcm16(raw)
+            else:
+                on_input_pcm16(b"\x00" * len(raw))
 
         def output_callback(outdata: bytearray, frames: int, _time_info: object, _status: object) -> None:
             needed = frames * 2  # 16-bit mono = 2 bytes per frame

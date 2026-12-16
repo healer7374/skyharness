@@ -256,6 +256,7 @@ class WorkerObservation:
     uia_snapshot: WindowSnapshot | None
     previous_steps: list[str] = field(default_factory=list)
     steering_notes: list[str] = field(default_factory=list)
+    desktop_context: str | None = None
 
 
 @dataclass

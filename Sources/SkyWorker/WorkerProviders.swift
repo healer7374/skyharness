@@ -140,6 +140,9 @@ public enum WorkerResponseParser {
         if !observation.steeringNotes.isEmpty {
             lines.append("User mid-task steering:\n" + observation.steeringNotes.joined(separator: "\n"))
         }
+        if let desktopContext = observation.desktopContext, !desktopContext.isEmpty {
+            lines.append("Desktop Context:\n\(desktopContext)")
+        }
         if let ax = observation.axSnapshot {
             lines.append("Frontmost App: \(ax.appName) (\(ax.windowTitle ?? "Untitled")), AX nodes: \(ax.totalNodeCount)")
             if let root = ax.root {
@@ -158,6 +161,10 @@ public enum WorkerResponseParser {
         lines.append("""
         Respond ONLY with valid JSON matching:
         {"thought":"...","isCompleted":false,"summary":null,"action":<one of the actions below or null when isCompleted=true>}
+        Rules:
+        1. If the user's goal is a question about what is currently on the computer/screen, set "isCompleted": true, "action": null, and write a concise, natural spoken answer in "summary" (use Simplified Chinese when the goal is Chinese).
+        2. If the user's request is incomplete or ambiguous (e.g. "帮我打开" without naming what to open), DO NOT guess or retry — immediately set "isCompleted": true, "action": null, and write a brief, polite spoken clarification question in "summary" (e.g. "你想打开哪个软件？可以直接说应用名称。").
+        3. Once the requested action has visibly succeeded on screen, set "isCompleted": true, "action": null, and provide a short spoken confirmation in "summary".
         Supported action formats:
         - Launch app: {"openApp":{"nameOrBundleID":"抖音"}}
         - Click AX element: {"clickElement":{"elementID":"ax-1","fallbackPoint":{"x":500,"y":500},"targetHint":"..."}}

@@ -152,6 +152,12 @@ class GeminiLiveClient:
             }
         )
 
+    async def speak_assistant_text(self, text: str) -> None:
+        await self.send_text_turn(f"[Background Worker Update] {text}")
+
+    async def update_system_context(self, instruction: str) -> None:
+        self._system_instruction = instruction
+
     async def send_tool_response(self, response: RealtimeToolResponse) -> None:
         await self._send_json(
             {

@@ -336,6 +336,7 @@ public actor DoubaoRealtimeClient: RealtimeSessionProvider {
 
     private var webSocketTask: URLSessionWebSocketTask?
     private var receiveTask: Task<Void, Never>?
+    private var pingTask: Task<Void, Never>?
     private var activeSystemInstruction: String = ""
     private var activeAppID: String = ""
     private var activeAccessToken: String = ""
@@ -345,6 +346,7 @@ public actor DoubaoRealtimeClient: RealtimeSessionProvider {
     private var consecutiveReconnects = 0
     private var latestASRUtterance: String = ""
     private var asrEmittedFinalForTurn: Bool = false
+    private var lastDirectTTSText: String = ""
 
     public init(
         endpoint: ProviderEndpointConfig = ProviderEndpointConfig(
@@ -388,6 +390,8 @@ public actor DoubaoRealtimeClient: RealtimeSessionProvider {
     public func disconnect() async {
         userInitiatedDisconnect = true
         isSessionReady = false
+        pingTask?.cancel()
+        pingTask = nil
         if let ws = webSocketTask {
             let finishSession = DoubaoBinaryProtocol.encodeClientFullRequest(
                 event: .finishSession,
@@ -428,6 +432,41 @@ public actor DoubaoRealtimeClient: RealtimeSessionProvider {
         try await ws.send(.data(frame))
     }
 
+    /// Synthesizes an exact assistant response via Volcengine `ChatTTSText (500)` without triggering
+    /// a redundant LLM guess, used after Vision Worker screen inspection or desktop execution.
+    public func speakAssistantText(_ text: String) async throws {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let ws = webSocketTask, isSessionReady, !trimmed.isEmpty else { return }
+        lastDirectTTSText = trimmed
+        let startPayload = try JSONSerialization.data(withJSONObject: [
+            "start": true,
+            "end": false,
+            "content": trimmed,
+        ])
+        let endPayload = try JSONSerialization.data(withJSONObject: [
+            "start": false,
+            "end": true,
+            "content": "",
+        ])
+        let startFrame = DoubaoBinaryProtocol.encodeClientFullRequest(
+            event: .chatTTSText,
+            sessionID: sessionID,
+            payloadData: startPayload
+        )
+        let endFrame = DoubaoBinaryProtocol.encodeClientFullRequest(
+            event: .chatTTSText,
+            sessionID: sessionID,
+            payloadData: endPayload
+        )
+        try await ws.send(.data(startFrame))
+        try await ws.send(.data(endFrame))
+        continuation.yield(.outputTranscript(trimmed, isFinal: true))
+    }
+
+    public func updateSystemContext(_ instruction: String) async {
+        self.activeSystemInstruction = instruction
+    }
+
     public func sendToolResponse(_ response: RealtimeToolResponse) async throws {
         // Tool execution updates are relayed via `sendTextTurn`.
     }
@@ -436,11 +475,13 @@ public actor DoubaoRealtimeClient: RealtimeSessionProvider {
 
     private func openSocketAndHandshake() async throws {
         receiveTask?.cancel()
+        pingTask?.cancel()
         webSocketTask?.cancel(with: .goingAway, reason: nil)
         isSessionReady = false
         sessionID = UUID().uuidString
         latestASRUtterance = ""
         asrEmittedFinalForTurn = false
+        lastDirectTTSText = ""
 
         let rawURL = (endpoint.baseURL?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
             ?? ProviderEndpointConfig.defaultDoubaoRealtimeURL
@@ -555,6 +596,13 @@ public actor DoubaoRealtimeClient: RealtimeSessionProvider {
         isSessionReady = true
         consecutiveReconnects = 0
         continuation.yield(.connected)
+        pingTask = Task { [weak task] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 15_000_000_000)
+                guard !Task.isCancelled, let task else { break }
+                task.sendPing { _ in }
+            }
+        }
         receiveTask = Task { [weak self] in
             await self?.receiveLoop(for: task)
         }
@@ -574,7 +622,12 @@ public actor DoubaoRealtimeClient: RealtimeSessionProvider {
             do {
                 let raw = try await receiveBinaryData(from: task)
                 guard let frame = DoubaoBinaryProtocol.decodeServerFrame(raw) else { continue }
-                handleDecodedFrame(frame)
+                if let reconnectReason = handleDecodedFrame(frame) {
+                    if !Task.isCancelled && !userInitiatedDisconnect {
+                        await attemptReconnect(reason: reconnectReason)
+                    }
+                    return
+                }
             } catch {
                 if Task.isCancelled || userInitiatedDisconnect { return }
                 let msg = error.localizedDescription
@@ -589,11 +642,16 @@ public actor DoubaoRealtimeClient: RealtimeSessionProvider {
         }
     }
 
-    private func handleDecodedFrame(_ frame: DoubaoDecodedFrame) {
+    /// Returns a non-nil reason string when the server terminated the active dialog session
+    /// (e.g. `52000042 DialogAudioIdleTimeoutError` or `sessionFailed`), triggering seamless recovery.
+    private func handleDecodedFrame(_ frame: DoubaoDecodedFrame) -> String? {
         if frame.messageType == DoubaoBinaryProtocol.msgTypeServerError {
             let detail = String(data: frame.payload, encoding: .utf8) ?? "errorCode=\(frame.errorCode ?? 0)"
-            continuation.yield(.error("豆包语音服务错误: \(detail)"))
-            return
+            if ReconnectBackoffPolicy.isNonRetryableError(detail) {
+                continuation.yield(.error("豆包语音鉴权错误: \(detail)"))
+                return nil
+            }
+            return "Server session reset (\(detail))"
         }
 
         let event = frame.eventCode.flatMap(DoubaoEventCode.init(rawValue:))
@@ -602,10 +660,10 @@ public actor DoubaoRealtimeClient: RealtimeSessionProvider {
             if !frame.payload.isEmpty {
                 continuation.yield(.audioOutputPCM(frame.payload))
             }
-            return
+            return nil
         }
 
-        guard let event else { return }
+        guard let event else { return nil }
 
         switch event {
         case .asrInfo:
@@ -640,23 +698,33 @@ public actor DoubaoRealtimeClient: RealtimeSessionProvider {
         case .chatResponse:
             if let root = try? JSONSerialization.jsonObject(with: frame.payload) as? [String: Any],
                let content = root["content"] as? String, !content.isEmpty {
+                if !lastDirectTTSText.isEmpty && lastDirectTTSText.contains(content) {
+                    break
+                }
                 continuation.yield(.outputTranscript(content, isFinal: false))
             }
 
         case .chatEnded, .ttsEnded:
+            lastDirectTTSText = ""
             continuation.yield(.turnCompleted)
 
-        case .sessionFailed, .connectionFailed:
-            let detail = String(data: frame.payload, encoding: .utf8) ?? "Session failed"
-            continuation.yield(.error("豆包语音会话中断: \(detail)"))
+        case .sessionFailed, .connectionFailed, .sessionFinished, .connectionFinished:
+            if !userInitiatedDisconnect {
+                let detail = String(data: frame.payload, encoding: .utf8) ?? "\(event)"
+                return "Session closed (\(detail))"
+            }
 
         default:
             break
         }
+        return nil
     }
 
     private func attemptReconnect(reason: String) async {
         guard !userInitiatedDisconnect else { return }
+        pingTask?.cancel()
+        pingTask = nil
+        webSocketTask?.cancel(with: .goingAway, reason: nil)
         webSocketTask = nil
         isSessionReady = false
 
@@ -687,6 +755,10 @@ public actor DoubaoRealtimeClient: RealtimeSessionProvider {
     public nonisolated func buildStartSessionPayload(systemInstruction: String) throws -> Data {
         let speakerName = (endpoint.speaker?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
             ?? ProviderEndpointConfig.defaultDoubaoSpeaker
+        let roleWithScreenGuard = """
+        \(systemInstruction)
+        【重要规则】你已接入 SkyHarness 实时屏幕感知与豆包视觉操作引擎，绝对禁止对用户说“我看不到你的屏幕”或“我是纯语音助手”。如果系统注入了当前桌面窗口摘要，可直接据此自然回答桌面概况。
+        """
         let payload: [String: Any] = [
             "asr": [
                 "extra": [
@@ -703,8 +775,8 @@ public actor DoubaoRealtimeClient: RealtimeSessionProvider {
             ],
             "dialog": [
                 "bot_name": "SkyHarness",
-                "system_role": systemInstruction,
-                "speaking_style": "语气自然简洁，像专业桌面助手一样直接回应，并在用户下达操作指令时简短确认。",
+                "system_role": roleWithScreenGuard,
+                "speaking_style": "语气自然简洁，像专业桌面助手一样直接回应。",
                 "extra": [
                     "strict_audit": false,
                     "input_mod": "audio",
