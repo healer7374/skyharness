@@ -1,0 +1,497 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+
+from ..control.interrupts import GlobalInterruptAndHotkeyMonitor, SafetyInterruptCoordinator
+from ..control.uia_inspector import UIAutomationInspector, get_foreground_process_info
+from ..control.win32_input import Win32InputExecutor
+from ..core.config import KeyringCredentialStore, ProviderKind, SkyConfig
+from ..core.geometry import DisplayGeometry, NormalizedPoint, NormalizedRect, ScreenRect
+from ..core.models import (
+    AnnotationItem,
+    AnnotationStyle,
+    ControlAction,
+    LiveSessionState,
+    OperatingMode,
+    RealtimeSessionEvent,
+    RealtimeToolCall,
+    RealtimeToolResponse,
+    VoiceTriggerMode,
+)
+from ..core.safety import HighRiskCategory, SafetyEvaluationContext, SafetyPolicyEngine
+from ..live.audio_pipeline import VoiceAudioPipeline
+from ..live.gemini_live import GeminiLiveClient
+from ..trace.recorder import TraceRecorder
+from ..vision.capture import ScreenCaptureService
+from ..worker.dispatcher import FastPathToolDispatcher
+from ..worker.providers import WorkerProviderFactory
+from ..worker.runner import WorkerEnvironment, WorkerSnapshotBundle, WorkerTaskRunner
+
+
+@dataclass
+class UIEventCallbacks:
+    on_log: Callable[[str], None]
+    on_hud_update: Callable[[LiveSessionState, OperatingMode, bool, str, bool], None]
+    on_show_annotation: Callable[[AnnotationItem], None]
+    on_clear_annotations: Callable[[], None]
+    on_capture_summary: Callable[[str], None]
+    on_uia_summary: Callable[[str], None]
+    on_traces_changed: Callable[[], None]
+
+
+class SkyWindowsOrchestrator:
+    """Async controller bridging Gemini Live, Audio, Privacy Screen Capture, Windows UIA,
+    Win32 SendInput, Safety Policy, Background Worker, and Trace Recording."""
+
+    def __init__(self, loop: asyncio.AbstractEventLoop, callbacks: UIEventCallbacks) -> None:
+        self.loop = loop
+        self.callbacks = callbacks
+        self.config = SkyConfig()
+        self.credentials = KeyringCredentialStore()
+        self.capture_service = ScreenCaptureService()
+        self.uia_inspector = UIAutomationInspector()
+        self.safety = SafetyPolicyEngine()
+        self.audio = VoiceAudioPipeline()
+        self.worker_runner = WorkerTaskRunner(safety_policy=self.safety)
+
+        self.interrupt_coordinator = SafetyInterruptCoordinator(
+            double_esc_interval_ms=self.config.double_esc_interval_ms,
+            takeover_threshold_px=self.config.takeover_move_threshold_px,
+        )
+        self.input_executor = Win32InputExecutor(on_synthetic_move=self.interrupt_coordinator.record_synthetic_move)
+        self.hotkey_monitor = GlobalInterruptAndHotkeyMonitor(
+            coordinator=self.interrupt_coordinator,
+            loop=loop,
+            on_toggle_session=lambda: asyncio.create_task(self.toggle_live_session()),
+            on_push_to_talk=lambda pressed: asyncio.create_task(self.handle_push_to_talk(pressed)),
+            on_emergency_stop=lambda: asyncio.create_task(self.trigger_emergency_stop("Double-Esc hotkey")),
+            on_human_takeover=lambda: asyncio.create_task(self.trigger_human_takeover()),
+        )
+
+        self.is_live_active = False
+        self.is_worker_running = False
+        self.emergency_stopped = False
+        self.human_takeover_active = False
+        self._state = LiveSessionState.IDLE
+        self._live_client: GeminiLiveClient | None = None
+        self._live_task: asyncio.Task[None] | None = None
+        self._video_task: asyncio.Task[None] | None = None
+        self._worker_task: asyncio.Task[None] | None = None
+        self._pending_confirm_future: asyncio.Future[bool] | None = None
+        self._latest_geometry = DisplayGeometry(1, ScreenRect(0, 0, 1920, 1080), 1.0)
+        self._virtual_desktop = ScreenRect(0, 0, 1920, 1080)
+
+        self.trace_recorder: TraceRecorder | None = None
+        if self.config.trace_enabled:
+            self.trace_recorder = TraceRecorder(TraceRecorder.default_base_directory())
+            self.trace_recorder.record("sessionStarted", "SkyHarness Windows session started")
+
+    def start_monitors(self) -> None:
+        started = self.hotkey_monitor.start()
+        self.callbacks.on_log(
+            "Global hotkeys active (Ctrl+Space toggle, Right Alt PTT, Double-Esc stop)."
+            if started
+            else "pynput unavailable; global hotkeys disabled (UI buttons still work)."
+        )
+
+    def stop_monitors(self) -> None:
+        self.hotkey_monitor.stop()
+
+    # MARK: - Live Session
+
+    async def toggle_live_session(self) -> None:
+        if self.is_live_active:
+            await self.stop_live_session()
+        else:
+            await self.start_live_session()
+
+    async def start_live_session(self) -> None:
+        if self.is_live_active:
+            return
+        self.emergency_stopped = False
+        self.human_takeover_active = False
+        self.is_live_active = True
+        self._update_hud(LiveSessionState.CONNECTING, "Connecting to Gemini Live...")
+
+        client = GeminiLiveClient(endpoint=self.config.live_provider, credential_store=self.credentials)
+        self._live_client = client
+
+        async def _run() -> None:
+            try:
+                instruction = GeminiLiveClient.default_system_instruction(self.config.operating_mode)
+                await client.connect(instruction)
+
+                initially_muted = self.config.voice_trigger_mode == VoiceTriggerMode.PUSH_TO_TALK
+                self.audio.start(
+                    on_input_pcm16=lambda chunk: asyncio.run_coroutine_threadsafe(
+                        client.send_audio_pcm(chunk), self.loop
+                    ),
+                    initially_muted=initially_muted,
+                )
+                self._video_task = asyncio.create_task(self._video_loop(client))
+                self._update_hud(
+                    LiveSessionState.LISTENING,
+                    "Connected — Hold Right Alt to speak" if initially_muted else "Listening — speak anytime",
+                )
+                self.callbacks.on_log("Gemini Live connected + audio/screen streaming active.")
+
+                async for event in client.events():
+                    await self._handle_live_event(event, client)
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:
+                self.callbacks.on_log(f"Live session error: {exc}")
+                if self.trace_recorder:
+                    self.trace_recorder.record("error", str(exc))
+                self._update_hud(LiveSessionState.IDLE, f"Error: {exc}")
+                await self.stop_live_session()
+
+        self._live_task = asyncio.create_task(_run())
+
+    async def stop_live_session(self) -> None:
+        if self._video_task:
+            self._video_task.cancel()
+            self._video_task = None
+        if self._live_task:
+            self._live_task.cancel()
+            self._live_task = None
+        self.audio.stop()
+        if self._live_client:
+            await self._live_client.disconnect()
+            self._live_client = None
+        self.is_live_active = False
+        if not self.emergency_stopped and not self.human_takeover_active:
+            self._update_hud(LiveSessionState.IDLE, "Ready — press Ctrl+Space to start")
+        if self.trace_recorder:
+            self.trace_recorder.record("sessionEnded", "Live session stopped")
+            self.callbacks.on_traces_changed()
+
+    async def _video_loop(self, client: GeminiLiveClient) -> None:
+        async for frame in self.capture_service.frame_stream(self.config.privacy, fps=1.0, max_dimension=1024):
+            self._latest_geometry = frame.metadata.display_geometry
+            await client.send_video_frame_jpeg(frame.jpeg_bytes)
+
+    async def handle_push_to_talk(self, pressed: bool) -> None:
+        if not self.is_live_active or self.config.voice_trigger_mode != VoiceTriggerMode.PUSH_TO_TALK:
+            return
+        self.audio.set_input_muted(not pressed)
+        self._update_hud(
+            LiveSessionState.LISTENING,
+            "Speaking (Push-to-Talk)..." if pressed else "Hold Right Alt to speak",
+        )
+        if self._live_client:
+            await self._live_client.send_activity_signal(active=pressed)
+
+    async def _handle_live_event(self, event: RealtimeSessionEvent, client: GeminiLiveClient) -> None:
+        if event.kind == "audioOutputPCM" and event.audio_pcm:
+            self._update_hud(LiveSessionState.SPEAKING, "Speaking...")
+            self.audio.enqueue_output_pcm24k(event.audio_pcm)
+        elif event.kind == "inputTranscript" and event.text:
+            self._update_hud(LiveSessionState.LISTENING, f"You: {event.text}")
+            if event.is_final and self.trace_recorder:
+                self.trace_recorder.record("transcript", f"User: {event.text}")
+        elif event.kind == "outputTranscript" and event.text:
+            self._update_hud(LiveSessionState.SPEAKING, event.text)
+            if event.is_final and self.trace_recorder:
+                self.trace_recorder.record("transcript", f"AI: {event.text}")
+        elif event.kind == "interrupted":
+            self.audio.flush_playback()
+            self._update_hud(LiveSessionState.LISTENING, "Interrupted — listening...")
+            self.callbacks.on_log("Voice barge-in detected; flushed audio playback.")
+        elif event.kind == "toolCallRequested" and event.tool_call:
+            await self._handle_tool_call(event.tool_call, client)
+
+    async def _handle_tool_call(self, call: RealtimeToolCall, client: GeminiLiveClient) -> None:
+        self.callbacks.on_log(f"Live tool call: {call.name}")
+        try:
+            cmd = FastPathToolDispatcher.parse(call)
+            if cmd.kind == "controlAction" and cmd.action is not None:
+                self._update_hud(LiveSessionState.EXECUTING_FAST_ACTION, f"Action: {call.name}")
+                out_json = await self._execute_fast_action(cmd.action, intent=call.name)
+                await client.send_tool_response(RealtimeToolResponse(call.id, call.name, out_json))
+                if self.is_live_active:
+                    self._update_hud(LiveSessionState.LISTENING, "Listening...")
+            elif cmd.kind == "dispatchTask" and cmd.text:
+                await self.start_worker_task(cmd.text, notify_client=client)
+                await client.send_tool_response(
+                    RealtimeToolResponse(call.id, call.name, json.dumps({"status": "dispatched", "goal": cmd.text}))
+                )
+            elif cmd.kind == "steerTask" and cmd.text:
+                await self.worker_runner.steer(cmd.text)
+                await client.send_tool_response(RealtimeToolResponse(call.id, call.name, '{"status":"steered"}'))
+            elif cmd.kind == "cancelTask":
+                await self.cancel_worker_task()
+                await client.send_tool_response(RealtimeToolResponse(call.id, call.name, '{"status":"cancelled"}'))
+            elif cmd.kind == "confirmPendingAction" and cmd.approved is not None:
+                self.resolve_confirmation(cmd.approved)
+                await client.send_tool_response(
+                    RealtimeToolResponse(call.id, call.name, json.dumps({"confirmed": cmd.approved}))
+                )
+        except Exception as exc:
+            await client.send_tool_response(
+                RealtimeToolResponse(call.id, call.name, json.dumps({"error": str(exc)}), is_error=True)
+            )
+
+    async def _execute_fast_action(self, action: ControlAction, intent: str) -> str:
+        if action.kind == "clearAnnotations":
+            self.callbacks.on_clear_annotations()
+            return '{"status":"cleared"}'
+        if action.kind == "annotate" and action.annotation is not None:
+            self.callbacks.on_show_annotation(action.annotation)
+            if self.trace_recorder:
+                self.trace_recorder.record("annotationShown", action.annotation.label or "Annotation")
+            return '{"status":"annotated"}'
+
+        _, proc_name = get_foreground_process_info()
+        focused = self.uia_inspector.focused_element(self._latest_geometry)
+        ctx = SafetyEvaluationContext(
+            mode=self.config.operating_mode,
+            dry_run=self.config.dry_run,
+            emergency_stopped=self.emergency_stopped,
+            human_takeover_active=self.human_takeover_active,
+            focused_element=focused,
+            active_process_name=proc_name,
+            spoken_intent=intent,
+        )
+        decision = self.safety.evaluate(action, ctx)
+        if self.trace_recorder:
+            self.trace_recorder.record("safetyDecision", f"FastPath {decision.verdict}")
+
+        if decision.verdict == "block":
+            return json.dumps({"status": "blocked", "reason": decision.reason})
+        if decision.verdict == "downgradeToHighlight":
+            if action.target_point:
+                pt = action.target_point
+                self.callbacks.on_show_annotation(
+                    AnnotationItem(
+                        rect=NormalizedRect(max(0.0, pt.x - 28.0), max(0.0, pt.y - 20.0), 56.0, 40.0),
+                        style=AnnotationStyle.HIGHLIGHT,
+                        label=action.target_hint or "Guide Cue",
+                    )
+                )
+            return json.dumps({"status": "highlighted_only", "reason": decision.reason})
+        if decision.verdict == "requireConfirmation":
+            approved = await self.request_user_confirmation(
+                summary=action.target_hint or action.kind,
+                reason=decision.reason or "",
+                category=decision.category or HighRiskCategory.MESSAGING,
+                highlight_point=action.target_point,
+            )
+            if not approved:
+                return '{"status":"denied_by_user"}'
+
+        await self.interrupt_coordinator.set_agent_executing(True)
+        try:
+            self._virtual_desktop = self.capture_service.virtual_desktop_bounds()
+            await self.input_executor.execute(action, self._latest_geometry, self._virtual_desktop, None)
+            if self.trace_recorder:
+                self.trace_recorder.record("actionExecuted", f"FastPath executed {action.kind}")
+            return '{"status":"ok"}'
+        except Exception as exc:
+            return json.dumps({"status": "error", "message": str(exc)})
+        finally:
+            await self.interrupt_coordinator.set_agent_executing(False)
+
+    # MARK: - Background Worker
+
+    async def start_worker_task(self, goal: str, notify_client: GeminiLiveClient | None = None) -> None:
+        if self._worker_task:
+            self._worker_task.cancel()
+        self.is_worker_running = True
+        provider = WorkerProviderFactory.make_provider(self.config.worker_provider, self.credentials)
+        self._update_hud(LiveSessionState.RUNNING_WORKER_TASK, f"Worker: {goal}")
+
+        async def _observe() -> WorkerSnapshotBundle:
+            frame = await self.capture_service.capture_frame(self.config.privacy)
+            self._latest_geometry = frame.metadata.display_geometry
+            uia = await asyncio.to_thread(self.uia_inspector.capture_frontmost_window, self._latest_geometry)
+            if self.trace_recorder:
+                f_name = self.trace_recorder.save_frame_snapshot(frame.jpeg_bytes)
+                self.trace_recorder.record("screenCaptured", "Worker frame", snapshot_file_name=f_name)
+                if uia:
+                    a_name = self.trace_recorder.save_uia_snapshot(uia)
+                    self.trace_recorder.record(
+                        "axCaptured", f"UIA: {uia.app_name} ({uia.total_node_count} nodes)", snapshot_file_name=a_name
+                    )
+            return WorkerSnapshotBundle(frame.jpeg_bytes, uia, self._latest_geometry)
+
+        async def _safety_ctx(target_node, intent):  # type: ignore[no-untyped-def]
+            _, proc_name = get_foreground_process_info()
+            return SafetyEvaluationContext(
+                mode=self.config.operating_mode,
+                dry_run=self.config.dry_run,
+                emergency_stopped=self.emergency_stopped,
+                human_takeover_active=self.human_takeover_active,
+                target_element=target_node,
+                focused_element=self.uia_inspector.focused_element(self._latest_geometry),
+                active_process_name=proc_name,
+                spoken_intent=intent,
+            )
+
+        async def _exec(action, geom, uia):  # type: ignore[no-untyped-def]
+            await self.interrupt_coordinator.set_agent_executing(True)
+            try:
+                vdesk = self.capture_service.virtual_desktop_bounds()
+                await self.input_executor.execute(action, geom, vdesk, uia)
+            finally:
+                await self.interrupt_coordinator.set_agent_executing(False)
+
+        env = WorkerEnvironment(
+            observe=_observe,
+            safety_context=_safety_ctx,
+            request_confirmation=lambda act, rsn, cat: self.request_user_confirmation(
+                act.target_hint or act.kind, rsn, cat, act.target_point
+            ),
+            show_annotation=lambda item: self._async_show_annotation(item),
+            execute_action=_exec,
+            on_progress=lambda u: self._async_progress(u.step_index, u.message),
+            trace_recorder=self.trace_recorder,
+        )
+
+        async def _run() -> None:
+            outcome = await self.worker_runner.run_task(goal, provider, env, max_steps=10)
+            self.is_worker_running = False
+            msg = f"Worker {outcome.kind} ({outcome.steps_executed} steps): {outcome.summary or outcome.reason or ''}"
+            self.callbacks.on_log(msg)
+            if notify_client and self.is_live_active:
+                await notify_client.send_text_turn(f"[Background Worker Update] {msg}")
+            self._update_hud(
+                LiveSessionState.LISTENING if self.is_live_active else LiveSessionState.IDLE,
+                msg,
+            )
+            self.callbacks.on_traces_changed()
+
+        self._worker_task = asyncio.create_task(_run())
+
+    async def cancel_worker_task(self) -> None:
+        await self.worker_runner.cancel()
+        if self._worker_task:
+            self._worker_task.cancel()
+            self._worker_task = None
+        self.is_worker_running = False
+        self.resolve_confirmation(False)
+
+    # MARK: - Confirmation, Emergency Stop & Diagnostics
+
+    async def request_user_confirmation(
+        self,
+        summary: str,
+        reason: str,
+        category: HighRiskCategory,
+        highlight_point: NormalizedPoint | None,
+    ) -> bool:
+        if highlight_point is not None:
+            self.callbacks.on_show_annotation(
+                AnnotationItem(
+                    rect=NormalizedRect(max(0.0, highlight_point.x - 32.0), max(0.0, highlight_point.y - 22.0), 64.0, 44.0),
+                    style=AnnotationStyle.HIGHLIGHT,
+                    label=f"Confirm: {summary}",
+                    color_hex="#F59E0B",
+                    ttl_seconds=20.0,
+                )
+            )
+        self._update_hud(LiveSessionState.AWAITING_CONFIRMATION, f"Confirm: {summary}?", awaiting_confirmation=True)
+        self.callbacks.on_log(f"Confirmation required ({category.value}): {reason}")
+        fut: asyncio.Future[bool] = self.loop.create_future()
+        if self._pending_confirm_future and not self._pending_confirm_future.done():
+            self._pending_confirm_future.set_result(False)
+        self._pending_confirm_future = fut
+        return await fut
+
+    def resolve_confirmation(self, approved: bool) -> None:
+        self.callbacks.on_clear_annotations()
+        if self._pending_confirm_future and not self._pending_confirm_future.done():
+            self._pending_confirm_future.set_result(approved)
+        self._pending_confirm_future = None
+        self._update_hud(
+            LiveSessionState.LISTENING if self.is_live_active else LiveSessionState.IDLE,
+            "Confirmed" if approved else "Cancelled",
+        )
+
+    async def trigger_emergency_stop(self, source: str) -> None:
+        self.emergency_stopped = True
+        self.audio.flush_playback()
+        await self.cancel_worker_task()
+        self.callbacks.on_clear_annotations()
+        self._update_hud(LiveSessionState.EMERGENCY_STOPPED, f"STOPPED ({source})")
+        self.callbacks.on_log(f"EMERGENCY STOP triggered by {source}")
+        if self.trace_recorder:
+            self.trace_recorder.record("emergencyStop", f"Triggered by {source}")
+
+    async def trigger_human_takeover(self) -> None:
+        self.human_takeover_active = True
+        await self.cancel_worker_task()
+        self._update_hud(LiveSessionState.PAUSED_BY_TAKEOVER, "Paused — human moved mouse")
+        self.callbacks.on_log("Human mouse takeover detected; yielded control.")
+        if self.trace_recorder:
+            self.trace_recorder.record("humanTakeover", "Mouse moved by user during execution")
+
+    def toggle_mode(self) -> None:
+        self.config.operating_mode = (
+            OperatingMode.ACT if self.config.operating_mode == OperatingMode.GUIDE else OperatingMode.GUIDE
+        )
+        self._update_hud(self._state, f"Mode -> {self.config.operating_mode.value}")
+
+    async def run_screen_capture_demo(self) -> None:
+        started = time.perf_counter()
+        frame = await self.capture_service.capture_frame(self.config.privacy)
+        latency = int((time.perf_counter() - started) * 1000)
+        g = frame.metadata.display_geometry
+        summary = f"{g.pixel_width}x{g.pixel_height} • {frame.metadata.byte_count // 1024} KB • {latency}ms • masked {frame.metadata.masked_window_count} private windows"
+        self.callbacks.on_capture_summary(summary)
+        self.callbacks.on_log(f"Screen captured: {summary}")
+        if self.trace_recorder:
+            snap = self.trace_recorder.save_frame_snapshot(frame.jpeg_bytes)
+            self.trace_recorder.record("screenCaptured", summary, latency_ms=latency, snapshot_file_name=snap)
+            self.callbacks.on_traces_changed()
+
+    async def run_uia_demo(self) -> None:
+        started = time.perf_counter()
+        snap = await asyncio.to_thread(self.uia_inspector.capture_frontmost_window, self._latest_geometry)
+        latency = int((time.perf_counter() - started) * 1000)
+        if snap is None:
+            msg = "UIA snapshot unavailable (run on Windows with uiautomation installed)."
+            self.callbacks.on_uia_summary(msg)
+            self.callbacks.on_log(msg)
+            return
+        summary = f'{snap.app_name} — "{snap.window_title or "Untitled"}" • {snap.total_node_count} UIA nodes • {latency}ms'
+        self.callbacks.on_uia_summary(summary)
+        self.callbacks.on_log(f"UIA captured: {summary}")
+        if self.trace_recorder:
+            file_name = self.trace_recorder.save_uia_snapshot(snap)
+            self.trace_recorder.record("axCaptured", summary, latency_ms=latency, snapshot_file_name=file_name)
+            self.callbacks.on_traces_changed()
+
+    def save_api_key(self, provider: ProviderKind, key: str) -> None:
+        if key.strip():
+            self.credentials.save_api_key(key.strip(), provider)
+            self.callbacks.on_log(f"Saved {provider.display_name} key to Credential Manager.")
+        else:
+            self.credentials.delete_api_key(provider)
+            self.callbacks.on_log(f"Removed {provider.display_name} key.")
+
+    async def _async_show_annotation(self, item: AnnotationItem) -> None:
+        self.callbacks.on_show_annotation(item)
+
+    async def _async_progress(self, step: int, message: str) -> None:
+        self._update_hud(LiveSessionState.RUNNING_WORKER_TASK, f"Worker [{step}]: {message}")
+        self.callbacks.on_log(f"Worker [{step}]: {message}")
+
+    def _update_hud(
+        self,
+        state: LiveSessionState,
+        subtitle: str,
+        awaiting_confirmation: bool = False,
+    ) -> None:
+        self._state = state
+        self.callbacks.on_hud_update(
+            state,
+            self.config.operating_mode,
+            self.config.dry_run,
+            subtitle,
+            awaiting_confirmation,
+        )

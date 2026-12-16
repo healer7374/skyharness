@@ -1,0 +1,858 @@
+import AppKit
+import Combine
+import Foundation
+import SkyControl
+import SkyCore
+import SkyLive
+import SkyOverlay
+import SkyTrace
+import SkyVision
+import SkyWorker
+
+@MainActor
+public final class SkyAppController: ObservableObject {
+    @Published public var config = SkyConfiguration()
+    @Published public var screenRecordingGranted = false
+    @Published public var accessibilityGranted = false
+    @Published public var microphoneGranted = false
+    @Published public var isLiveSessionActive = false
+    @Published public var isWorkerRunning = false
+    @Published public var emergencyStopped = false
+    @Published public var humanTakeoverActive = false
+    @Published public var hudVisible = false
+    @Published public var statusLog: [String] = []
+    @Published public var lastCaptureSummary: String = "Not captured yet"
+    @Published public var lastAXSummary: String = "Not inspected yet"
+    @Published public var traceSessionPath: String = ""
+    @Published public var traceSessions: [TraceSessionSummary] = []
+    @Published public var selectedTraceEvents: [TraceEvent] = []
+    @Published public var selectedTraceDirectory: URL?
+
+    public let hudController = FloatingHUDController()
+    public let overlayController = AnnotationOverlayController()
+
+    private let captureService = ScreenCaptureService()
+    private let axInspector = AccessibilityInspector()
+    private let safetyEngine = SafetyPolicyEngine()
+    private let credentialStore = KeychainCredentialStore()
+    private let audioPipeline = VoiceAudioPipeline()
+    private let workerRunner = WorkerTaskRunner()
+    private let hotkeyManager = GlobalHotkeyManager()
+    private let interruptCoordinator: SafetyInterruptCoordinator
+    private let interruptMonitor: GlobalInterruptMonitor
+    private let inputExecutor: InputExecutor
+
+    private var traceRecorder: TraceRecorder?
+    private var liveClient: GeminiLiveClient?
+    private var liveEventTask: Task<Void, Never>?
+    private var videoStreamTask: Task<Void, Never>?
+    private var workerTask: Task<Void, Never>?
+    private var latestGeometry: DisplayGeometry
+    private var confirmationContinuation: CheckedContinuation<Bool, Never>?
+
+    public init() {
+        let bounds = CGDisplayBounds(CGMainDisplayID())
+        self.latestGeometry = DisplayGeometry(
+            displayID: CGMainDisplayID(),
+            globalFrame: ScreenRect(bounds),
+            scaleFactor: 2.0
+        )
+
+        let coordinator = SafetyInterruptCoordinator(
+            doubleEscIntervalMs: 450,
+            takeoverThresholdPt: 48.0
+        )
+        self.interruptCoordinator = coordinator
+        self.interruptMonitor = GlobalInterruptMonitor(coordinator: coordinator)
+        self.inputExecutor = InputExecutor(syntheticObserver: coordinator)
+
+        configureCallbacks()
+        refreshPermissions()
+        setupTraceRecorder()
+        refreshTraceSessions()
+        interruptMonitor.start()
+        hotkeyManager.start()
+        appendLog("SkyHarness ready — press ⌃Space to toggle live session, double-Esc to stop.")
+    }
+
+    private func configureCallbacks() {
+        interruptMonitor.onEmergencyStop = { [weak self] in
+            self?.triggerEmergencyStop(source: "Double-Esc hotkey")
+        }
+        interruptMonitor.onHumanTakeover = { [weak self] in
+            self?.triggerHumanTakeover()
+        }
+
+        hotkeyManager.onToggleSession = { [weak self] in
+            self?.toggleLiveSession()
+        }
+        hotkeyManager.onPushToTalkChanged = { [weak self] isPressed in
+            self?.handlePushToTalk(isPressed: isPressed)
+        }
+
+        let vm = hudController.viewModel
+        vm.operatingMode = config.operatingMode
+        vm.dryRun = config.dryRun
+        vm.onToggleMode = { [weak self] in
+            self?.toggleOperatingMode()
+        }
+        vm.onEmergencyStop = { [weak self] in
+            self?.triggerEmergencyStop(source: "HUD button")
+        }
+        vm.onToggleSession = { [weak self] in
+            self?.toggleLiveSession()
+        }
+        vm.onApproveConfirmation = { [weak self] in
+            self?.resolveConfirmation(approved: true)
+        }
+        vm.onDenyConfirmation = { [weak self] in
+            self?.resolveConfirmation(approved: false)
+        }
+    }
+
+    private func setupTraceRecorder() {
+        guard config.traceEnabled else { return }
+        do {
+            let recorder = try TraceRecorder(baseDirectory: TraceRecorder.defaultBaseDirectory())
+            self.traceRecorder = recorder
+            self.traceSessionPath = recorder.sessionDirectory.path
+            Task {
+                _ = try? await recorder.record(
+                    kind: .sessionStarted,
+                    summary: "SkyHarness session started (mode=\(config.operatingMode.rawValue))"
+                )
+            }
+        } catch {
+            appendLog("Trace recorder init failed: \(error.localizedDescription)")
+        }
+    }
+
+    // MARK: - Live Realtime Session (M2)
+
+    public func toggleLiveSession() {
+        if isLiveSessionActive {
+            stopLiveSession()
+        } else {
+            startLiveSession()
+        }
+    }
+
+    public func startLiveSession() {
+        guard !isLiveSessionActive else { return }
+        refreshPermissions()
+        emergencyStopped = false
+        humanTakeoverActive = false
+
+        if !hudVisible {
+            toggleHUD()
+        }
+        overlayController.attach()
+
+        let client = GeminiLiveClient(
+            endpoint: config.liveProvider,
+            credentialStore: credentialStore
+        )
+        self.liveClient = client
+        self.isLiveSessionActive = true
+        hudController.viewModel.sessionState = .connecting
+        hudController.viewModel.subtitle = "Connecting to Gemini Live..."
+        appendLog("Connecting to Gemini Live (\(config.liveProvider.model))...")
+
+        liveEventTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let instruction = GeminiLiveClient.defaultSystemInstruction(mode: self.config.operatingMode)
+                try await client.connect(systemInstruction: instruction)
+
+                let initiallyMuted = self.config.voiceTriggerMode == .pushToTalk
+                try self.audioPipeline.start(initiallyMuted: initiallyMuted) { pcmChunk in
+                    Task {
+                        try? await client.sendAudioPCM(pcmChunk)
+                    }
+                }
+
+                self.startVideoStream(to: client)
+                self.hudController.viewModel.sessionState = .listening
+                self.hudController.viewModel.subtitle = initiallyMuted
+                    ? "Connected — Hold Right Option to speak"
+                    : "Listening — speak anytime (barge-in enabled)"
+                self.appendLog("Gemini Live connected + hardware AEC mic streaming.")
+
+                for await event in client.events {
+                    if Task.isCancelled { break }
+                    await self.handleLiveEvent(event, client: client)
+                }
+            } catch {
+                self.appendLog("Live session error: \(error.localizedDescription)")
+                self.recordTrace(kind: .error, summary: error.localizedDescription)
+                self.hudController.viewModel.subtitle = "Error: \(error.localizedDescription)"
+                self.stopLiveSession()
+            }
+        }
+    }
+
+    public func stopLiveSession() {
+        liveEventTask?.cancel()
+        liveEventTask = nil
+        videoStreamTask?.cancel()
+        videoStreamTask = nil
+        audioPipeline.stop()
+
+        if let client = liveClient {
+            Task { await client.disconnect() }
+            liveClient = nil
+        }
+
+        isLiveSessionActive = false
+        if !emergencyStopped && !humanTakeoverActive {
+            hudController.viewModel.sessionState = .idle
+            hudController.viewModel.subtitle = "Ready — press ⌃Space to start"
+        }
+        appendLog("Live session stopped.")
+        recordTrace(kind: .sessionEnded, summary: "Live session stopped")
+        refreshTraceSessions()
+    }
+
+    private func startVideoStream(to client: GeminiLiveClient) {
+        videoStreamTask?.cancel()
+        let scope = config.privacy.captureScope
+        let privacy = config.privacy
+        let stream = captureService.frameStream(scope: scope, privacy: privacy, fps: 1.0, maxDimension: 1024, jpegQuality: 0.65)
+
+        videoStreamTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                for try await frame in stream {
+                    if Task.isCancelled { break }
+                    self.latestGeometry = frame.metadata.displayGeometry
+                    try? await client.sendVideoFrameJPEG(frame.jpegData)
+                }
+            } catch {
+                self.appendLog("Screen stream stopped: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func handlePushToTalk(isPressed: Bool) {
+        guard isLiveSessionActive, config.voiceTriggerMode == .pushToTalk else { return }
+        audioPipeline.setInputMuted(!isPressed)
+        hudController.viewModel.subtitle = isPressed
+            ? "Speaking (Push-to-Talk)..."
+            : "Hold Right Option to speak"
+        if let client = liveClient {
+            Task {
+                try? await client.sendActivitySignal(active: isPressed)
+            }
+        }
+    }
+
+    private func handleLiveEvent(_ event: RealtimeSessionEvent, client: GeminiLiveClient) async {
+        switch event {
+        case .connected:
+            hudController.viewModel.sessionState = .listening
+
+        case .audioOutputPCM(let pcm24k):
+            hudController.viewModel.sessionState = .speaking
+            audioPipeline.enqueueOutputPCM24k(pcm24k)
+
+        case .inputTranscript(let text, let isFinal):
+            hudController.viewModel.subtitle = "You: \(text)"
+            if isFinal {
+                recordTrace(kind: .transcript, summary: "User: \(text)")
+            }
+
+        case .outputTranscript(let text, let isFinal):
+            hudController.viewModel.subtitle = text
+            if isFinal {
+                recordTrace(kind: .transcript, summary: "AI: \(text)")
+            }
+
+        case .interrupted:
+            audioPipeline.flushPlayback()
+            hudController.viewModel.sessionState = .listening
+            hudController.viewModel.subtitle = "Interrupted — listening..."
+            appendLog("Voice barge-in detected; flushed audio playback.")
+
+        case .toolCallRequested(let call):
+            await handleToolCall(call, client: client)
+
+        case .disconnected(let reason):
+            appendLog("Live disconnected: \(reason ?? "closed")")
+            if isLiveSessionActive {
+                stopLiveSession()
+            }
+
+        case .error(let message):
+            appendLog("Live error: \(message)")
+            recordTrace(kind: .error, summary: message)
+        }
+    }
+
+    // MARK: - Fast Path & Slow Path Dispatch (M2 + M3)
+
+    private func handleToolCall(_ call: RealtimeToolCall, client: GeminiLiveClient) async {
+        appendLog("Live tool call: \(call.name)")
+        do {
+            let command = try FastPathToolDispatcher.parse(call)
+            switch command {
+            case .controlAction(let action):
+                hudController.viewModel.sessionState = .executingFastAction
+                let resultMessage = await executeGuardedFastAction(action, intent: call.name)
+                try? await client.sendToolResponse(
+                    RealtimeToolResponse(callID: call.id, name: call.name, outputJSON: resultMessage)
+                )
+                if isLiveSessionActive {
+                    hudController.viewModel.sessionState = .listening
+                }
+
+            case .dispatchTask(let goal):
+                startWorkerTask(goal: goal, notifyClient: client)
+                try? await client.sendToolResponse(
+                    RealtimeToolResponse(
+                        callID: call.id,
+                        name: call.name,
+                        outputJSON: "{\"status\":\"dispatched\",\"goal\":\"\(goal)\"}"
+                    )
+                )
+
+            case .steerTask(let instruction):
+                await workerRunner.steer(instruction)
+                appendLog("Steered active worker task: \(instruction)")
+                try? await client.sendToolResponse(
+                    RealtimeToolResponse(callID: call.id, name: call.name, outputJSON: "{\"status\":\"steered\"}")
+                )
+
+            case .cancelTask:
+                cancelWorkerTask()
+                try? await client.sendToolResponse(
+                    RealtimeToolResponse(callID: call.id, name: call.name, outputJSON: "{\"status\":\"cancelled\"}")
+                )
+
+            case .confirmPendingAction(let approved):
+                resolveConfirmation(approved: approved)
+                try? await client.sendToolResponse(
+                    RealtimeToolResponse(
+                        callID: call.id,
+                        name: call.name,
+                        outputJSON: "{\"confirmed\":\(approved)}"
+                    )
+                )
+            }
+        } catch {
+            appendLog("Tool dispatch failed: \(error.localizedDescription)")
+            try? await client.sendToolResponse(
+                RealtimeToolResponse(
+                    callID: call.id,
+                    name: call.name,
+                    outputJSON: "{\"error\":\"\(error.localizedDescription)\"}",
+                    isError: true
+                )
+            )
+        }
+    }
+
+    private func executeGuardedFastAction(_ action: ControlAction, intent: String) async -> String {
+        if case .clearAnnotations = action {
+            overlayController.clearAll()
+            return "{\"status\":\"cleared\"}"
+        }
+        if case .annotate(let item) = action {
+            overlayController.show(item)
+            recordTrace(kind: .annotationShown, summary: item.label ?? "Annotation")
+            return "{\"status\":\"annotated\"}"
+        }
+
+        let focused = axInspector.focusedElement(displayGeometry: latestGeometry)
+        let activeBundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        let context = SafetyEvaluationContext(
+            mode: config.operatingMode,
+            dryRun: config.dryRun,
+            emergencyStopped: emergencyStopped,
+            humanTakeoverActive: humanTakeoverActive,
+            targetElement: nil,
+            focusedElement: focused,
+            activeAppBundleID: activeBundle,
+            spokenIntent: intent
+        )
+
+        let decision = safetyEngine.evaluate(action: action, context: context)
+        recordTrace(kind: .safetyDecision, summary: "FastPath \(decision)")
+
+        switch decision {
+        case .block(let reason):
+            hudController.viewModel.subtitle = "Blocked: \(reason)"
+            return "{\"status\":\"blocked\",\"reason\":\"\(reason)\"}"
+
+        case .downgradeToHighlight(let reason):
+            if let pt = action.targetPoint {
+                overlayController.show(
+                    AnnotationItem(
+                        rect: NormalizedRect(x: max(0, pt.x - 28), y: max(0, pt.y - 20), width: 56, height: 40),
+                        style: .highlight,
+                        label: action.targetHint ?? "Guide Cue",
+                        colorHex: "#38BDF8",
+                        ttlSeconds: 4.5
+                    )
+                )
+            }
+            return "{\"status\":\"highlighted_only\",\"reason\":\"\(reason)\"}"
+
+        case .requireConfirmation(let reason, let category):
+            let approved = await requestUserConfirmation(
+                summary: action.targetHint ?? "\(action)",
+                reason: reason,
+                category: category,
+                highlightPoint: action.targetPoint
+            )
+            guard approved else {
+                return "{\"status\":\"denied_by_user\"}"
+            }
+            return await runNativeAction(action, axSnapshot: nil)
+
+        case .allow:
+            return await runNativeAction(action, axSnapshot: nil)
+        }
+    }
+
+    private func runNativeAction(_ action: ControlAction, axSnapshot: AXWindowSnapshot?) async -> String {
+        if let pt = action.targetPoint {
+            overlayController.show(
+                AnnotationItem(
+                    rect: NormalizedRect(x: max(0, pt.x - 12), y: max(0, pt.y - 12), width: 24, height: 24),
+                    style: .ripple,
+                    colorHex: "#F59E0B",
+                    ttlSeconds: 1.2
+                )
+            )
+        }
+        await interruptCoordinator.setAgentExecuting(true)
+        defer {
+            Task { await interruptCoordinator.setAgentExecuting(false) }
+        }
+        do {
+            try await inputExecutor.execute(action, displayGeometry: latestGeometry, axSnapshot: axSnapshot)
+            recordTrace(kind: .actionExecuted, summary: "FastPath executed \(action)")
+            return "{\"status\":\"ok\"}"
+        } catch {
+            appendLog("Action failed: \(error.localizedDescription)")
+            return "{\"status\":\"error\",\"message\":\"\(error.localizedDescription)\"}"
+        }
+    }
+
+    // MARK: - Async Background Worker (M3)
+
+    public func startWorkerTask(goal: String, notifyClient: GeminiLiveClient? = nil) {
+        let trimmed = goal.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+
+        workerTask?.cancel()
+        isWorkerRunning = true
+        if !hudVisible { toggleHUD() }
+        hudController.viewModel.sessionState = .runningWorkerTask
+        hudController.viewModel.subtitle = "Worker: \(trimmed)"
+        appendLog("Dispatched Worker task (\(config.workerProvider.kind.displayName)): \(trimmed)")
+
+        let provider = WorkerProviderFactory.makeProvider(
+            config: config.workerProvider,
+            credentialStore: credentialStore
+        )
+
+        let env = WorkerEnvironment(
+            observe: { [weak self] in
+                guard let self else {
+                    throw SkyVisionError.noDisplayAvailable
+                }
+                let scope = await MainActor.run { self.config.privacy.captureScope }
+                let privacy = await MainActor.run { self.config.privacy }
+                let frame = try await self.captureService.captureFrame(scope: scope, privacy: privacy)
+                let geometry = frame.metadata.displayGeometry
+                await MainActor.run { self.latestGeometry = geometry }
+                let ax = await MainActor.run {
+                    self.axInspector.captureFrontmostWindow(displayGeometry: geometry)
+                }
+                if let recorder = await MainActor.run(body: { self.traceRecorder }) {
+                    let frameFile = try? await recorder.saveFrameSnapshot(frame.jpegData)
+                    _ = try? await recorder.record(
+                        kind: .screenCaptured,
+                        summary: "Worker observation frame",
+                        snapshotFileName: frameFile
+                    )
+                    if let ax {
+                        let axFile = try? await recorder.saveAXSnapshot(ax)
+                        _ = try? await recorder.record(
+                            kind: .axCaptured,
+                            summary: "Worker AX: \(ax.appName) (\(ax.totalNodeCount) nodes)",
+                            snapshotFileName: axFile
+                        )
+                    }
+                }
+                return WorkerSnapshotBundle(screenshotJPEG: frame.jpegData, axSnapshot: ax, displayGeometry: geometry)
+            },
+            safetyContext: { [weak self] targetElement, intent in
+                guard let self else { return SafetyEvaluationContext(mode: .guide) }
+                return await MainActor.run {
+                    SafetyEvaluationContext(
+                        mode: self.config.operatingMode,
+                        dryRun: self.config.dryRun,
+                        emergencyStopped: self.emergencyStopped,
+                        humanTakeoverActive: self.humanTakeoverActive,
+                        targetElement: targetElement,
+                        focusedElement: self.axInspector.focusedElement(displayGeometry: self.latestGeometry),
+                        activeAppBundleID: NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
+                        spokenIntent: intent
+                    )
+                }
+            },
+            requestConfirmation: { [weak self] action, reason, category in
+                guard let self else { return false }
+                return await self.requestUserConfirmation(
+                    summary: action.targetHint ?? "\(action)",
+                    reason: reason,
+                    category: category,
+                    highlightPoint: action.targetPoint
+                )
+            },
+            showAnnotation: { [weak self] item in
+                await MainActor.run {
+                    self?.overlayController.show(item)
+                }
+            },
+            executeAction: { [weak self] action, geometry, axSnapshot in
+                guard let self else { return }
+                await self.interruptCoordinator.setAgentExecuting(true)
+                defer {
+                    Task { await self.interruptCoordinator.setAgentExecuting(false) }
+                }
+                try await self.inputExecutor.execute(action, displayGeometry: geometry, axSnapshot: axSnapshot)
+            },
+            onProgress: { [weak self] update in
+                await MainActor.run {
+                    self?.hudController.viewModel.subtitle = "Worker [\(update.stepIndex)]: \(update.message)"
+                    self?.appendLog("Worker [\(update.state.rawValue)]: \(update.message)")
+                }
+            },
+            traceRecorder: traceRecorder
+        )
+
+        workerTask = Task { [weak self] in
+            guard let self else { return }
+            let outcome = await self.workerRunner.runTask(
+                goal: trimmed,
+                provider: provider,
+                maxSteps: 10,
+                environment: env
+            )
+            self.isWorkerRunning = false
+            let summaryText: String
+            switch outcome {
+            case .completed(let summary, let steps):
+                summaryText = "Worker completed in \(steps) steps: \(summary)"
+            case .cancelled(let steps):
+                summaryText = "Worker cancelled after \(steps) steps."
+            case .reachedMaxSteps(let steps):
+                summaryText = "Worker stopped at max steps (\(steps))."
+            case .failed(let reason, let steps):
+                summaryText = "Worker failed at step \(steps): \(reason)"
+            }
+            self.appendLog(summaryText)
+            if self.isLiveSessionActive {
+                self.hudController.viewModel.sessionState = .listening
+                try? await notifyClient?.sendTextTurn("[Background Worker Update] \(summaryText)")
+            } else if !self.emergencyStopped {
+                self.hudController.viewModel.sessionState = .idle
+            }
+            self.refreshTraceSessions()
+        }
+    }
+
+    public func cancelWorkerTask() {
+        Task { await workerRunner.cancel() }
+        workerTask?.cancel()
+        workerTask = nil
+        isWorkerRunning = false
+        resolveConfirmation(approved: false)
+        appendLog("Worker task cancelled.")
+    }
+
+    // MARK: - Confirmation Gate (Voice + HUD Button)
+
+    private func requestUserConfirmation(
+        summary: String,
+        reason: String,
+        category: HighRiskCategory,
+        highlightPoint: NormalizedPoint?
+    ) async -> Bool {
+        if !hudVisible { toggleHUD() }
+        if let pt = highlightPoint {
+            overlayController.show(
+                AnnotationItem(
+                    rect: NormalizedRect(x: max(0, pt.x - 32), y: max(0, pt.y - 22), width: 64, height: 44),
+                    style: .highlight,
+                    label: "Confirm: \(summary)",
+                    colorHex: "#F59E0B",
+                    ttlSeconds: 20.0
+                )
+            )
+        }
+        hudController.viewModel.sessionState = .awaitingConfirmation
+        hudController.viewModel.subtitle = "Confirm: \(summary)?"
+        hudController.viewModel.pendingConfirmation = PendingConfirmationPrompt(
+            summary: summary,
+            reason: reason,
+            category: category
+        )
+        return await withCheckedContinuation { continuation in
+            self.confirmationContinuation?.resume(returning: false)
+            self.confirmationContinuation = continuation
+        }
+    }
+
+    public func resolveConfirmation(approved: Bool) {
+        guard let continuation = confirmationContinuation else {
+            // Also clear demo prompt if triggered standalone.
+            if let demoPrompt = hudController.viewModel.pendingConfirmation {
+                hudController.viewModel.pendingConfirmation = nil
+                hudController.viewModel.sessionState = isLiveSessionActive ? .listening : .idle
+                hudController.viewModel.subtitle = approved ? "Approved: \(demoPrompt.summary)" : "Cancelled: \(demoPrompt.summary)"
+                overlayController.clearAll()
+            }
+            return
+        }
+        confirmationContinuation = nil
+        let summary = hudController.viewModel.pendingConfirmation?.summary ?? "Action"
+        hudController.viewModel.pendingConfirmation = nil
+        hudController.viewModel.sessionState = isLiveSessionActive ? .listening : .idle
+        hudController.viewModel.subtitle = approved ? "Approved: \(summary)" : "Cancelled: \(summary)"
+        overlayController.clearAll()
+        appendLog("Confirmation \(approved ? "APPROVED" : "DENIED"): \(summary)")
+        continuation.resume(returning: approved)
+    }
+
+    // MARK: - Permissions
+
+    public func refreshPermissions() {
+        screenRecordingGranted = ScreenCaptureService.hasPermission()
+        accessibilityGranted = AccessibilityInspector.hasPermission(prompt: false)
+        microphoneGranted = VoiceAudioPipeline.hasMicrophonePermission()
+    }
+
+    public func requestScreenRecordingPermission() {
+        _ = ScreenCaptureService.requestPermission()
+        refreshPermissions()
+        appendLog("Requested Screen Recording permission.")
+    }
+
+    public func requestAccessibilityPermission() {
+        _ = AccessibilityInspector.hasPermission(prompt: true)
+        refreshPermissions()
+        appendLog("Requested Accessibility permission.")
+    }
+
+    public func requestMicrophonePermission() {
+        Task {
+            let granted = await VoiceAudioPipeline.requestMicrophonePermission()
+            self.microphoneGranted = granted
+            self.appendLog("Microphone permission: \(granted ? "granted" : "denied")")
+        }
+    }
+
+    // MARK: - HUD & Mode Controls
+
+    public func toggleHUD() {
+        hudVisible.toggle()
+        if hudVisible {
+            hudController.show()
+        } else {
+            hudController.hide()
+        }
+    }
+
+    public func toggleOperatingMode() {
+        config.operatingMode = (config.operatingMode == .guide) ? .act : .guide
+        hudController.viewModel.operatingMode = config.operatingMode
+        hudController.viewModel.subtitle = "Mode -> \(config.operatingMode == .guide ? "Guide (visual only)" : "Act")"
+        appendLog("Operating mode -> \(config.operatingMode.rawValue)")
+    }
+
+    public func setDryRun(_ enabled: Bool) {
+        config.dryRun = enabled
+        hudController.viewModel.dryRun = enabled
+        appendLog("Dry-Run -> \(enabled ? "ON" : "OFF")")
+    }
+
+    public func clearStopFlags() {
+        emergencyStopped = false
+        humanTakeoverActive = false
+        hudController.viewModel.sessionState = isLiveSessionActive ? .listening : .idle
+        hudController.viewModel.subtitle = "Ready — safety locks cleared"
+        appendLog("Cleared emergency stop / takeover locks.")
+    }
+
+    public func triggerEmergencyStop(source: String) {
+        emergencyStopped = true
+        audioPipeline.flushPlayback()
+        cancelWorkerTask()
+        overlayController.clearAll()
+        hudController.viewModel.pendingConfirmation = nil
+        hudController.viewModel.sessionState = .emergencyStopped
+        hudController.viewModel.subtitle = "STOPPED (\(source))"
+        appendLog("EMERGENCY STOP triggered by \(source)")
+        recordTrace(kind: .emergencyStop, summary: "Triggered by \(source)")
+    }
+
+    private func triggerHumanTakeover() {
+        humanTakeoverActive = true
+        cancelWorkerTask()
+        hudController.viewModel.sessionState = .pausedByTakeover
+        hudController.viewModel.subtitle = "Paused — human moved mouse"
+        appendLog("Human mouse takeover detected; yielded control.")
+        recordTrace(kind: .humanTakeover, summary: "Mouse moved by user during execution")
+    }
+
+    // MARK: - M1/M3 Native Self-Test Demos
+
+    public func runOverlayDemo() {
+        overlayController.attach()
+        overlayController.show(
+            AnnotationItem(
+                rect: NormalizedRect(x: 360, y: 260, width: 280, height: 140),
+                style: .highlight,
+                label: "SkyHarness Click-Through Highlight",
+                colorHex: "#38BDF8",
+                ttlSeconds: 4.5
+            )
+        )
+        overlayController.show(
+            AnnotationItem(
+                rect: NormalizedRect(x: 480, y: 310, width: 40, height: 40),
+                style: .arrow(from: NormalizedPoint(x: 240, y: 180)),
+                label: "Guide Pointer",
+                colorHex: "#34D399",
+                ttlSeconds: 4.5
+            )
+        )
+        appendLog("Rendered click-through overlay demo.")
+        recordTrace(kind: .annotationShown, summary: "Rendered overlay demo")
+        refreshTraceSessions()
+    }
+
+    public func runScreenCaptureDemo() {
+        Task {
+            let started = Date()
+            do {
+                let frame = try await captureService.captureFrame(
+                    scope: config.privacy.captureScope,
+                    privacy: config.privacy
+                )
+                let latencyMs = Int(Date().timeIntervalSince(started) * 1000)
+                let geom = frame.metadata.displayGeometry
+                latestGeometry = geom
+                lastCaptureSummary = "\(geom.pixelWidth)x\(geom.pixelHeight) • \(frame.metadata.byteCount / 1024) KB • \(latencyMs)ms • excluded \(frame.metadata.excludedBundleIDs.count) apps"
+                appendLog("Screen captured: \(lastCaptureSummary)")
+                if let recorder = traceRecorder {
+                    let fileName = try? await recorder.saveFrameSnapshot(frame.jpegData)
+                    _ = try? await recorder.record(
+                        kind: .screenCaptured,
+                        summary: lastCaptureSummary,
+                        latencyMs: latencyMs,
+                        snapshotFileName: fileName
+                    )
+                }
+                refreshTraceSessions()
+            } catch {
+                lastCaptureSummary = "Error: \(error.localizedDescription)"
+                appendLog("Capture failed: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    public func runAXInspectionDemo() {
+        let started = Date()
+        guard let snapshot = axInspector.captureFrontmostWindow(displayGeometry: latestGeometry) else {
+            lastAXSummary = "Accessibility permission required or no frontmost window."
+            appendLog(lastAXSummary)
+            return
+        }
+        let latencyMs = Int(Date().timeIntervalSince(started) * 1000)
+        lastAXSummary = "\(snapshot.appName) — \"\(snapshot.windowTitle ?? "Untitled")\" • \(snapshot.totalNodeCount) AX nodes • \(latencyMs)ms"
+        appendLog("AX captured: \(lastAXSummary)")
+        if let recorder = traceRecorder {
+            Task {
+                let fileName = try? await recorder.saveAXSnapshot(snapshot)
+                _ = try? await recorder.record(
+                    kind: .axCaptured,
+                    summary: lastAXSummary,
+                    latencyMs: latencyMs,
+                    snapshotFileName: fileName
+                )
+                self.refreshTraceSessions()
+            }
+        }
+    }
+
+    public func runHighRiskGateDemo() {
+        Task {
+            let approved = await requestUserConfirmation(
+                summary: "Click \"Send Email\"",
+                reason: "Action appears to send a message or email.",
+                category: .messaging,
+                highlightPoint: NormalizedPoint(x: 780, y: 820)
+            )
+            appendLog("High-risk demo gate returned: \(approved ? "APPROVED" : "DENIED")")
+        }
+    }
+
+    // MARK: - Trace Inspector (M4)
+
+    public func refreshTraceSessions() {
+        traceSessions = TraceLoader.listSessions(in: TraceRecorder.defaultBaseDirectory())
+        if let selected = selectedTraceDirectory {
+            loadTraceEvents(from: selected)
+        }
+    }
+
+    public func loadTraceEvents(from directory: URL) {
+        selectedTraceDirectory = directory
+        selectedTraceEvents = (try? TraceLoader.loadEvents(from: directory)) ?? []
+    }
+
+    // MARK: - Credentials
+
+    public func hasAPIKey(for provider: ProviderKind) -> Bool {
+        credentialStore.apiKey(for: provider) != nil
+    }
+
+    public func saveAPIKey(_ key: String, for provider: ProviderKind) {
+        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        do {
+            if trimmed.isEmpty {
+                try credentialStore.deleteAPIKey(for: provider)
+                appendLog("Removed \(provider.displayName) key from Keychain.")
+            } else {
+                try credentialStore.saveAPIKey(trimmed, for: provider)
+                appendLog("Saved \(provider.displayName) key to Keychain.")
+            }
+            objectWillChange.send()
+        } catch {
+            appendLog("Keychain error: \(error.localizedDescription)")
+        }
+    }
+
+    // MARK: - Helpers
+
+    private func recordTrace(kind: TraceEventKind, summary: String) {
+        guard let recorder = traceRecorder else { return }
+        Task {
+            _ = try? await recorder.record(kind: kind, summary: summary)
+        }
+    }
+
+    private func appendLog(_ message: String) {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm:ss"
+        statusLog.insert("[\(formatter.string(from: Date()))] \(message)", at: 0)
+        if statusLog.count > 80 {
+            statusLog.removeLast(statusLog.count - 80)
+        }
+    }
+}

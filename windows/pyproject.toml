@@ -1,0 +1,46 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "skyharness-win"
+version = "0.1.0"
+description = "SkyHarness for Windows — Real-time voice-controlled desktop assistant and evaluation harness"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "httpx>=0.28.0",
+    "pillow>=11.0.0",
+    "websockets>=14.0",
+    "keyring>=25.5.0",
+    "mss>=10.0.0",
+]
+
+[project.optional-dependencies]
+desktop = [
+    "PySide6>=6.8.0",
+    "sounddevice>=0.5.1",
+    "numpy>=2.0.0",
+    "pynput>=1.7.7",
+]
+windows = [
+    "uiautomation>=2.0.20; sys_platform == 'win32'",
+    "comtypes>=1.4.8; sys_platform == 'win32'",
+]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.25.0",
+    "pyinstaller>=6.11.0",
+]
+
+[project.scripts]
+skyharness-win = "skyharness_win.app.main:main"
+skyharness-eval-win = "skyharness_win.cli.eval_cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/skyharness_win"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"

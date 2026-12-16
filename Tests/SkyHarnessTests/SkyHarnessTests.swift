@@ -1,0 +1,431 @@
+import CoreGraphics
+import Foundation
+import SkyControl
+import SkyCore
+import SkyLive
+import SkyTrace
+import SkyWorker
+import Testing
+
+// MARK: - Test Double for Async Worker Loop
+
+private actor ScriptedWorkerProvider: WorkerModelProvider {
+    nonisolated let endpoint = ProviderEndpointConfig(kind: .gemini, baseURL: nil, model: "scripted-mock")
+    private var steps: [WorkerStepResult]
+    private(set) var receivedObservations: [WorkerObservation] = []
+
+    init(steps: [WorkerStepResult]) {
+        self.steps = steps
+    }
+
+    func planNextStep(observation: WorkerObservation) async throws -> WorkerStepResult {
+        receivedObservations.append(observation)
+        guard !steps.isEmpty else {
+            return WorkerStepResult(thought: "Done", isCompleted: true, summary: "Finished")
+        }
+        return steps.removeFirst()
+    }
+}
+
+private actor ActionRecorder {
+    private(set) var executed: [ControlAction] = []
+    private(set) var annotations: [AnnotationItem] = []
+
+    func recordExecution(_ action: ControlAction) {
+        executed.append(action)
+    }
+
+    func recordAnnotation(_ item: AnnotationItem) {
+        annotations.append(item)
+    }
+}
+
+@Suite("SkyHarness M1–M4 Core, Live & Worker Tests")
+struct SkyHarnessTests {
+    // MARK: - Coordinate Mapping
+
+    @Test("CoordinateMapper handles multi-display negative origin and round-trips accurately")
+    func coordinateRoundTrip() {
+        let secondaryDisplay = DisplayGeometry(
+            displayID: 2,
+            globalFrame: ScreenRect(x: -1920, y: 120, width: 1920, height: 1080),
+            scaleFactor: 2.0
+        )
+        let norm = NormalizedPoint(x: 250, y: 500)
+        let global = CoordinateMapper.normalizedToGlobalCGPoint(norm, in: secondaryDisplay)
+        #expect(abs(global.x - (-1440.0)) < 0.001)
+        #expect(abs(global.y - 660.0) < 0.001)
+
+        let back = CoordinateMapper.globalCGPointToNormalized(global, in: secondaryDisplay)
+        #expect(abs(back.x - 250.0) < 0.001)
+        #expect(abs(back.y - 500.0) < 0.001)
+    }
+
+    @Test("NormalizedPoint and NormalizedRect clamp out-of-bounds values")
+    func normalizedClamping() {
+        let pt = NormalizedPoint(x: -50, y: 1400)
+        #expect(pt.x == 0)
+        #expect(pt.y == 1000)
+
+        let rect = NormalizedRect(x: 900, y: 800, width: 300, height: 400)
+        #expect(rect.width == 100)
+        #expect(rect.height == 200)
+    }
+
+    // MARK: - Safety Policy Engine
+
+    @Test("Guide mode downgrades mutating clicks to visual highlights while allowing annotations")
+    func guideModeSafety() {
+        let engine = SafetyPolicyEngine()
+        let guideContext = SafetyEvaluationContext(mode: .guide)
+
+        let clickDecision = engine.evaluate(
+            action: .click(point: NormalizedPoint(x: 500, y: 500), targetHint: "OK"),
+            context: guideContext
+        )
+        if case .downgradeToHighlight = clickDecision {
+            // Expected
+        } else {
+            Issue.record("Expected downgradeToHighlight in guide mode, got \(clickDecision)")
+        }
+
+        let annotateDecision = engine.evaluate(
+            action: .annotate(AnnotationItem(rect: NormalizedRect(x: 100, y: 100, width: 50, height: 50))),
+            context: guideContext
+        )
+        #expect(annotateDecision == .allow)
+    }
+
+    @Test("AXSecureTextField password inputs and protected apps are strictly blocked")
+    func secureFieldHardBlock() {
+        let engine = SafetyPolicyEngine()
+        let passwordNode = AXElementNode(
+            id: "ax-9",
+            role: "AXSecureTextField",
+            title: "Password",
+            isSecureTextField: true
+        )
+
+        let typeDecision = engine.evaluate(
+            action: .typeText(text: "secret", useClipboard: true),
+            context: SafetyEvaluationContext(mode: .act, focusedElement: passwordNode)
+        )
+        if case .block = typeDecision {
+            // Expected
+        } else {
+            Issue.record("Expected hard block on AXSecureTextField, got \(typeDecision)")
+        }
+
+        let appDecision = engine.evaluate(
+            action: .click(point: NormalizedPoint(x: 300, y: 300)),
+            context: SafetyEvaluationContext(mode: .act, activeAppBundleID: "com.1password.1password")
+        )
+        if case .block = appDecision {
+            // Expected
+        } else {
+            Issue.record("Expected hard block inside 1Password, got \(appDecision)")
+        }
+    }
+
+    @Test("High-risk actions require user confirmation in English and Chinese")
+    func highRiskConfirmationGate() {
+        let engine = SafetyPolicyEngine()
+        let ctx = SafetyEvaluationContext(mode: .act)
+
+        let sendDecision = engine.evaluate(
+            action: .click(point: NormalizedPoint(x: 700, y: 800), targetHint: "Send Email"),
+            context: ctx
+        )
+        if case .requireConfirmation(_, let category) = sendDecision {
+            #expect(category == .messaging)
+        } else {
+            Issue.record("Expected messaging confirmation, got \(sendDecision)")
+        }
+
+        let payDecision = engine.evaluate(
+            action: .click(point: NormalizedPoint(x: 700, y: 800), targetHint: "立即支付"),
+            context: ctx
+        )
+        if case .requireConfirmation(_, let category) = payDecision {
+            #expect(category == .paymentOrPurchase)
+        } else {
+            Issue.record("Expected payment confirmation, got \(payDecision)")
+        }
+
+        let cmdDeleteDecision = engine.evaluate(
+            action: .keyCombo(key: "delete", modifiers: [.command]),
+            context: ctx
+        )
+        if case .requireConfirmation(_, let category) = cmdDeleteDecision {
+            #expect(category == .destructiveFileAction)
+        } else {
+            Issue.record("Expected destructive confirmation for Cmd+Delete, got \(cmdDeleteDecision)")
+        }
+
+        let benignDecision = engine.evaluate(
+            action: .click(point: NormalizedPoint(x: 200, y: 200), targetHint: "Next Page"),
+            context: ctx
+        )
+        #expect(benignDecision == .allow)
+    }
+
+    @Test("Dry-run downgrades otherwise allowed actions without executing")
+    func dryRunDowngrade() {
+        let engine = SafetyPolicyEngine()
+        let decision = engine.evaluate(
+            action: .click(point: NormalizedPoint(x: 100, y: 100), targetHint: "Search"),
+            context: SafetyEvaluationContext(mode: .act, dryRun: true)
+        )
+        if case .downgradeToHighlight = decision {
+            // Expected
+        } else {
+            Issue.record("Expected dry-run downgrade, got \(decision)")
+        }
+    }
+
+    // MARK: - Interrupt & Human Takeover Detectors
+
+    @Test("DoubleEscapeDetector triggers only when two presses occur within threshold")
+    func doubleEscapeDetection() {
+        var detector = DoubleEscapeDetector(intervalMs: 450)
+        #expect(detector.registerEscapePress(at: 10.0) == false)
+        #expect(detector.registerEscapePress(at: 10.8) == false)
+        #expect(detector.registerEscapePress(at: 11.1) == true)
+        #expect(detector.registerEscapePress(at: 11.2) == false)
+    }
+
+    @Test("PhysicalTakeoverDetector ignores synthetic moves and catches human grab")
+    func physicalMouseTakeover() {
+        var detector = PhysicalTakeoverDetector(movementThresholdPt: 48.0, syntheticGraceWindowSeconds: 0.14)
+        detector.recordSyntheticMove(to: CGPoint(x: 500, y: 500), at: 100.0)
+
+        #expect(detector.observePointerMove(to: CGPoint(x: 502, y: 501), at: 100.05, isAgentExecuting: true) == false)
+        #expect(detector.observePointerMove(to: CGPoint(x: 620, y: 500), at: 100.25, isAgentExecuting: true) == true)
+        #expect(detector.observePointerMove(to: CGPoint(x: 900, y: 900), at: 101.0, isAgentExecuting: false) == false)
+    }
+
+    // MARK: - Gemini Live Protocol & Fast Path Tool Dispatcher (M2)
+
+    @Test("GeminiLiveClient parses audio chunks, transcripts, interrupts, and tool calls")
+    func geminiLiveMessageParsing() throws {
+        let samplePCM = Data([0x01, 0x02, 0x03, 0x04]).base64EncodedString()
+        let json = """
+        {
+          "serverContent": {
+            "interrupted": true,
+            "inputTranscription": { "text": "帮我点左上角", "finished": true },
+            "outputTranscription": { "text": "好的，正在高亮", "finished": false },
+            "modelTurn": {
+              "parts": [
+                { "inlineData": { "mimeType": "audio/pcm;rate=24000", "data": "\(samplePCM)" } }
+              ]
+            }
+          },
+          "toolCall": {
+            "functionCalls": [
+              {
+                "id": "call-42",
+                "name": "highlight_region",
+                "args": { "x": 100, "y": 200, "width": 80, "height": 40, "label": "Settings" }
+              }
+            ]
+          }
+        }
+        """
+        let events = GeminiLiveClient.parseServerMessage(Data(json.utf8))
+        #expect(events.count == 5)
+
+        var sawInterrupt = false
+        var sawAudio = false
+        var sawToolCall: RealtimeToolCall?
+        for event in events {
+            switch event {
+            case .interrupted: sawInterrupt = true
+            case .audioOutputPCM(let data): sawAudio = (data == Data([0x01, 0x02, 0x03, 0x04]))
+            case .toolCallRequested(let call): sawToolCall = call
+            default: break
+            }
+        }
+        #expect(sawInterrupt)
+        #expect(sawAudio)
+        #expect(sawToolCall?.id == "call-42")
+
+        let dispatched = try FastPathToolDispatcher.parse(sawToolCall!)
+        if case .controlAction(.annotate(let item)) = dispatched {
+            #expect(item.label == "Settings")
+            #expect(item.rect.x == 100)
+            #expect(item.rect.y == 200)
+        } else {
+            Issue.record("Expected annotate command, got \(dispatched)")
+        }
+    }
+
+    @Test("FastPathToolDispatcher parses click, dispatch_task, steer_task, and voice confirmation")
+    func fastPathDispatcherCoverage() throws {
+        let dispatchCall = RealtimeToolCall(id: "1", name: "dispatch_task", argumentsJSON: #"{"goal":"Book flight"}"#)
+        #expect(try FastPathToolDispatcher.parse(dispatchCall) == .dispatchTask(goal: "Book flight"))
+
+        let steerCall = RealtimeToolCall(id: "2", name: "steer_task", argumentsJSON: #"{"instruction":"Use Wednesday"}"#)
+        #expect(try FastPathToolDispatcher.parse(steerCall) == .steerTask(instruction: "Use Wednesday"))
+
+        let confirmCall = RealtimeToolCall(id: "3", name: "confirm_pending_action", argumentsJSON: #"{"approved":true}"#)
+        #expect(try FastPathToolDispatcher.parse(confirmCall) == .confirmPendingAction(approved: true))
+
+        let keyCall = RealtimeToolCall(id: "4", name: "key_combo", argumentsJSON: #"{"key":"c","modifiers":["command"]}"#)
+        #expect(try FastPathToolDispatcher.parse(keyCall) == .controlAction(.keyCombo(key: "c", modifiers: [.command])))
+    }
+
+    // MARK: - Async Worker Loop, Steering & Confirmation Gate (M3)
+
+    @Test("WorkerTaskRunner executes multi-step workflow, honors high-risk gate, and drains steering notes")
+    func workerTaskRunnerEndToEnd() async {
+        let runner = WorkerTaskRunner()
+        let recorder = ActionRecorder()
+        let provider = ScriptedWorkerProvider(steps: [
+            WorkerStepResult(
+                thought: "Click search field",
+                action: .click(point: NormalizedPoint(x: 400, y: 120), targetHint: "Search Bar"),
+                isCompleted: false
+            ),
+            WorkerStepResult(
+                thought: "Click Send button",
+                action: .click(point: NormalizedPoint(x: 820, y: 760), targetHint: "Send Email"),
+                isCompleted: false
+            ),
+            WorkerStepResult(
+                thought: "Email sent",
+                isCompleted: true,
+                summary: "Sent email successfully"
+            ),
+        ])
+
+        let geom = DisplayGeometry(displayID: 1, globalFrame: ScreenRect(x: 0, y: 0, width: 1440, height: 900))
+        let env = WorkerEnvironment(
+            observe: {
+                WorkerSnapshotBundle(screenshotJPEG: nil, axSnapshot: nil, displayGeometry: geom)
+            },
+            safetyContext: { target, intent in
+                SafetyEvaluationContext(mode: .act, targetElement: target, spokenIntent: intent)
+            },
+            requestConfirmation: { action, _, category in
+                // Inject a mid-flight steering note right when confirming step 2!
+                await runner.steer("CC Alex as well")
+                return category == .messaging && action.targetHint == "Send Email"
+            },
+            showAnnotation: { item in
+                await recorder.recordAnnotation(item)
+            },
+            executeAction: { action, _, _ in
+                await recorder.recordExecution(action)
+            },
+            onProgress: { _ in }
+        )
+
+        let outcome = await runner.runTask(goal: "Search and send email", provider: provider, maxSteps: 5, environment: env)
+        #expect(outcome == .completed(summary: "Sent email successfully", stepsExecuted: 2))
+
+        let executed = await recorder.executed
+        #expect(executed.count == 2)
+
+        let observations = await provider.receivedObservations
+        #expect(observations.count == 3)
+        #expect(observations[2].steeringNotes == ["CC Alex as well"])
+    }
+
+    // MARK: - Trace Recorder & Loader (M4)
+
+    @Test("TraceRecorder persists JSONL events and snapshots and reloads cleanly")
+    func tracePersistenceRoundTrip() async throws {
+        let tempBase = FileManager.default.temporaryDirectory
+            .appendingPathComponent("skyharness-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempBase) }
+
+        let recorder = try TraceRecorder(baseDirectory: tempBase, sessionID: "test-session")
+        let jpegFile = try await recorder.saveFrameSnapshot(Data([0xFF, 0xD8, 0xFF, 0xD9]))
+        _ = try await recorder.record(kind: .sessionStarted, summary: "Start")
+        _ = try await recorder.record(
+            kind: .screenCaptured,
+            summary: "Captured display",
+            latencyMs: 42,
+            snapshotFileName: jpegFile
+        )
+
+        let sessions = TraceLoader.listSessions(in: tempBase)
+        #expect(sessions.count == 1)
+        #expect(sessions.first?.eventCount == 2)
+
+        let events = try TraceLoader.loadEvents(from: recorder.sessionDirectory)
+        #expect(events.count == 2)
+        #expect(events[1].latencyMs == 42)
+        #expect(events[1].snapshotFileName == jpegFile)
+    }
+
+    // MARK: - Worker Response Parser & Prompt Security
+
+    @Test("WorkerResponseParser unwraps markdown JSON fences and parses ControlAction")
+    func workerJSONParsing() throws {
+        let raw = """
+        ```json
+        {
+          "thought": "Click the Compose button",
+          "isCompleted": false,
+          "summary": null,
+          "action": {
+            "clickElement": {
+              "elementID": "ax-4",
+              "fallbackPoint": { "x": 120, "y": 240 },
+              "targetHint": "Compose"
+            }
+          }
+        }
+        ```
+        """
+        let step = try WorkerResponseParser.parseStep(from: raw, latencyMs: 310)
+        #expect(step.thought == "Click the Compose button")
+        #expect(step.isCompleted == false)
+        #expect(step.latencyMs == 310)
+        #expect(
+            step.action == .clickElement(
+                elementID: "ax-4",
+                fallbackPoint: NormalizedPoint(x: 120, y: 240),
+                targetHint: "Compose"
+            )
+        )
+    }
+
+    @Test("Worker prompt excludes AXSecureTextField nodes")
+    func workerPromptFiltersSecureFields() {
+        let root = AXElementNode(
+            id: "ax-0",
+            role: "AXWindow",
+            title: "Login",
+            frame: NormalizedRect.full,
+            children: [
+                AXElementNode(
+                    id: "ax-1",
+                    role: "AXTextField",
+                    title: "Username",
+                    frame: NormalizedRect(x: 100, y: 100, width: 200, height: 30)
+                ),
+                AXElementNode(
+                    id: "ax-2",
+                    role: "AXSecureTextField",
+                    title: "Master Secret",
+                    frame: NormalizedRect(x: 100, y: 150, width: 200, height: 30),
+                    isSecureTextField: true
+                ),
+            ]
+        )
+        let snapshot = AXWindowSnapshot(appName: "Browser", processID: 123, windowTitle: "Login", root: root, totalNodeCount: 3)
+        let obs = WorkerObservation(
+            goal: "Sign in",
+            stepIndex: 1,
+            screenshotJPEG: nil,
+            displayGeometry: DisplayGeometry(displayID: 1, globalFrame: ScreenRect(x: 0, y: 0, width: 1440, height: 900)),
+            axSnapshot: snapshot
+        )
+        let prompt = WorkerResponseParser.buildUserPrompt(for: obs)
+        #expect(prompt.contains("Username"))
+        #expect(!prompt.contains("Master Secret"))
+    }
+}

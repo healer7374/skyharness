@@ -1,0 +1,269 @@
+from __future__ import annotations
+
+import base64
+import json
+from pathlib import Path
+
+import pytest
+from PIL import Image
+
+from skyharness_win.cli.eval_cli import main as eval_cli_main
+from skyharness_win.control.interrupts import DoubleEscapeDetector, PhysicalTakeoverDetector
+from skyharness_win.control.win32_input import resolve_vk_code
+from skyharness_win.core.config import ProviderEndpointConfig, ProviderKind
+from skyharness_win.core.geometry import CoordinateMapper, DisplayGeometry, NormalizedPoint, NormalizedRect, ScreenRect
+from skyharness_win.core.models import (
+    AnnotationItem,
+    ControlAction,
+    KeyModifier,
+    OperatingMode,
+    RealtimeToolCall,
+    UIElementNode,
+    WindowSnapshot,
+    WorkerObservation,
+    WorkerStepResult,
+)
+from skyharness_win.core.safety import HighRiskCategory, SafetyEvaluationContext, SafetyPolicyEngine
+from skyharness_win.live.gemini_live import GeminiLiveClient
+from skyharness_win.trace.recorder import TraceLoader, TraceRecorder
+from skyharness_win.vision.capture import apply_privacy_masks
+from skyharness_win.worker.dispatcher import FastPathToolDispatcher
+from skyharness_win.worker.providers import WorkerResponseParser
+from skyharness_win.worker.runner import WorkerEnvironment, WorkerSnapshotBundle, WorkerTaskRunner
+
+
+def test_coordinate_mapper_multi_monitor_and_sendinput_abs() -> None:
+    secondary = DisplayGeometry(display_id=2, global_frame=ScreenRect(-1920, 120, 1920, 1080), scale_factor=1.5)
+    pt = NormalizedPoint(250, 500)
+    vx, vy = CoordinateMapper.normalized_to_virtual_pixel(pt, secondary)
+    assert vx == -1440
+    assert vy == 660
+
+    back = CoordinateMapper.virtual_pixel_to_normalized(vx, vy, secondary)
+    assert abs(back.x - 250.0) < 0.01
+    assert abs(back.y - 500.0) < 0.01
+
+    virtual_desktop = ScreenRect(-1920, 0, 3840, 1080)
+    ax, ay = CoordinateMapper.virtual_pixel_to_sendinput_abs(-1920, 0, virtual_desktop)
+    assert (ax, ay) == (0, 0)
+    ax2, ay2 = CoordinateMapper.virtual_pixel_to_sendinput_abs(1919, 1079, virtual_desktop)
+    assert (ax2, ay2) == (65535, 65535)
+
+
+def test_privacy_window_pixel_masking() -> None:
+    img = Image.new("RGB", (400, 200), color=(255, 255, 255))
+    display_frame = ScreenRect(0, 0, 400, 200)
+    blocked = [ScreenRect(50, 40, 100, 80)]
+
+    masked, count = apply_privacy_masks(img, display_frame, blocked)
+    assert count == 1
+    assert masked.getpixel((100, 80)) == (12, 14, 18)
+    assert masked.getpixel((10, 10)) == (255, 255, 255)
+
+
+def test_safety_policy_engine_windows_rules() -> None:
+    engine = SafetyPolicyEngine()
+
+    # Guide mode downgrades mutating click
+    d_guide = engine.evaluate(
+        ControlAction(kind="click", point=NormalizedPoint(500, 500), target_hint="OK"),
+        SafetyEvaluationContext(mode=OperatingMode.GUIDE),
+    )
+    assert d_guide.verdict == "downgradeToHighlight"
+
+    # Password UIA control hard-blocked
+    pw_node = UIElementNode(id="uia-7", control_type="EditControl", name="Password", is_password=True)
+    d_pw = engine.evaluate(
+        ControlAction(kind="typeText", text="hunter2"),
+        SafetyEvaluationContext(mode=OperatingMode.ACT, focused_element=pw_node),
+    )
+    assert d_pw.verdict == "block"
+
+    # Protected password manager process hard-blocked
+    d_proc = engine.evaluate(
+        ControlAction(kind="click", point=NormalizedPoint(200, 200)),
+        SafetyEvaluationContext(mode=OperatingMode.ACT, active_process_name="KeePassXC.exe"),
+    )
+    assert d_proc.verdict == "block"
+
+    # High-risk Shift+Delete, Send, Chinese payment require confirmation
+    d_del = engine.evaluate(
+        ControlAction(kind="keyCombo", key="delete", modifiers=(KeyModifier.SHIFT,)),
+        SafetyEvaluationContext(mode=OperatingMode.ACT),
+    )
+    assert d_del.verdict == "requireConfirmation"
+    assert d_del.category == HighRiskCategory.DESTRUCTIVE_FILE_ACTION
+
+    d_pay = engine.evaluate(
+        ControlAction(kind="click", point=NormalizedPoint(700, 800), target_hint="立即支付"),
+        SafetyEvaluationContext(mode=OperatingMode.ACT),
+    )
+    assert d_pay.verdict == "requireConfirmation"
+    assert d_pay.category == HighRiskCategory.PAYMENT_OR_PURCHASE
+
+    # Benign click allowed
+    d_ok = engine.evaluate(
+        ControlAction(kind="click", point=NormalizedPoint(200, 200), target_hint="Next Page"),
+        SafetyEvaluationContext(mode=OperatingMode.ACT),
+    )
+    assert d_ok.verdict == "allow"
+
+
+def test_double_escape_and_physical_takeover_and_vk_codes() -> None:
+    esc = DoubleEscapeDetector(interval_ms=450)
+    assert esc.register_escape_press(10.0) is False
+    assert esc.register_escape_press(10.8) is False
+    assert esc.register_escape_press(11.1) is True
+    assert esc.register_escape_press(11.2) is False
+
+    takeover = PhysicalTakeoverDetector(movement_threshold_px=48.0, synthetic_grace_window_seconds=0.14)
+    takeover.record_synthetic_move(500.0, 500.0, 100.0)
+    assert takeover.observe_pointer_move(502.0, 501.0, 100.05, is_agent_executing=True) is False
+    assert takeover.observe_pointer_move(620.0, 500.0, 100.25, is_agent_executing=True) is True
+    assert takeover.observe_pointer_move(900.0, 900.0, 101.0, is_agent_executing=False) is False
+
+    assert resolve_vk_code("enter") == 0x0D
+    assert resolve_vk_code("c") == 0x43
+    assert resolve_vk_code("f4") == 0x73
+
+
+def test_gemini_live_parser_and_fast_path_dispatcher() -> None:
+    pcm = base64.b64encode(b"\x01\x02\x03\x04").decode("ascii")
+    payload = {
+        "serverContent": {
+            "interrupted": True,
+            "inputTranscription": {"text": "帮我高亮设置", "finished": True},
+            "outputTranscription": {"text": "好的", "finished": False},
+            "modelTurn": {"parts": [{"inlineData": {"mimeType": "audio/pcm;rate=24000", "data": pcm}}]},
+        },
+        "toolCall": {
+            "functionCalls": [
+                {
+                    "id": "call-99",
+                    "name": "highlight_region",
+                    "args": {"x": 100, "y": 200, "width": 80, "height": 40, "label": "Settings"},
+                }
+            ]
+        },
+    }
+    events = GeminiLiveClient.parse_server_message(json.dumps(payload).encode("utf-8"))
+    assert len(events) == 5
+    tool_evt = next(e for e in events if e.kind == "toolCallRequested")
+    assert tool_evt.tool_call is not None
+    cmd = FastPathToolDispatcher.parse(tool_evt.tool_call)
+    assert cmd.kind == "controlAction"
+    assert cmd.action is not None and cmd.action.kind == "annotate"
+    assert cmd.action.annotation is not None and cmd.action.annotation.label == "Settings"
+
+    confirm_cmd = FastPathToolDispatcher.parse(
+        RealtimeToolCall(id="c1", name="confirm_pending_action", arguments_json='{"approved": true}')
+    )
+    assert confirm_cmd.kind == "confirmPendingAction" and confirm_cmd.approved is True
+
+
+def test_worker_prompt_redacts_password_controls_and_parses_fenced_json() -> None:
+    root = UIElementNode(
+        id="uia-0",
+        control_type="WindowControl",
+        name="Sign In",
+        frame=NormalizedRect(0, 0, 1000, 1000),
+        children=[
+            UIElementNode(
+                id="uia-1",
+                control_type="EditControl",
+                name="Username",
+                frame=NormalizedRect(100, 100, 200, 30),
+            ),
+            UIElementNode(
+                id="uia-2",
+                control_type="EditControl",
+                name="Master Secret",
+                frame=NormalizedRect(100, 150, 200, 30),
+                is_password=True,
+            ),
+        ],
+    )
+    snap = WindowSnapshot("Edge", "msedge.exe", 42, "Sign In", root, 3)
+    obs = WorkerObservation("Sign in", 1, None, DisplayGeometry(1, ScreenRect(0, 0, 1920, 1080)), snap)
+    prompt = WorkerResponseParser.build_user_prompt(obs)
+    assert "Username" in prompt
+    assert "Master Secret" not in prompt
+
+    raw = '```json\n{"thought":"Click login","isCompleted":false,"summary":null,"action":{"clickElement":{"elementID":"uia-1","fallbackPoint":{"x":120,"y":240},"targetHint":"Login"}}}\n```'
+    step = WorkerResponseParser.parse_step(raw, latency_ms=215)
+    assert step.thought == "Click login"
+    assert step.action is not None
+    assert step.action.kind == "clickElement"
+    assert step.action.element_id == "uia-1"
+
+
+@pytest.mark.asyncio
+async def test_worker_task_runner_steering_and_confirmation_gate() -> None:
+    class ScriptedProvider:
+        endpoint = ProviderEndpointConfig(ProviderKind.GEMINI, "mock")
+
+        def __init__(self) -> None:
+            self.observations: list[WorkerObservation] = []
+            self._steps = [
+                WorkerStepResult(
+                    thought="Click search",
+                    action=ControlAction(kind="click", point=NormalizedPoint(400, 120), target_hint="Search"),
+                ),
+                WorkerStepResult(
+                    thought="Click Send",
+                    action=ControlAction(kind="click", point=NormalizedPoint(820, 760), target_hint="Send Email"),
+                ),
+                WorkerStepResult(thought="Done", is_completed=True, summary="Email sent"),
+            ]
+
+        async def plan_next_step(self, observation: WorkerObservation) -> WorkerStepResult:
+            self.observations.append(observation)
+            return self._steps.pop(0)
+
+    runner = WorkerTaskRunner()
+    provider = ScriptedProvider()
+    executed: list[ControlAction] = []
+    annotations: list[AnnotationItem] = []
+    geom = DisplayGeometry(1, ScreenRect(0, 0, 1920, 1080))
+
+    async def _observe() -> WorkerSnapshotBundle:
+        return WorkerSnapshotBundle(None, None, geom)
+
+    async def _ctx(node: UIElementNode | None, intent: str) -> SafetyEvaluationContext:
+        return SafetyEvaluationContext(mode=OperatingMode.ACT, target_element=node, spoken_intent=intent)
+
+    async def _confirm(action: ControlAction, _reason: str, category: HighRiskCategory) -> bool:
+        await runner.steer("CC Alex as well")
+        return category == HighRiskCategory.MESSAGING and action.target_hint == "Send Email"
+
+    async def _show(item: AnnotationItem) -> None:
+        annotations.append(item)
+
+    async def _exec(action: ControlAction, _g: DisplayGeometry, _u: WindowSnapshot | None) -> None:
+        executed.append(action)
+
+    async def _progress(_u: object) -> None:
+        pass
+
+    env = WorkerEnvironment(_observe, _ctx, _confirm, _show, _exec, _progress)
+    outcome = await runner.run_task("Search and send email", provider, env, max_steps=5)
+    assert outcome.kind == "completed"
+    assert outcome.steps_executed == 2
+    assert len(executed) == 2
+    assert provider.observations[2].steering_notes == ["CC Alex as well"]
+
+
+def test_trace_recorder_and_eval_cli_bench(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    recorder = TraceRecorder(tmp_path, session_id="win-test-session")
+    snap_name = recorder.save_frame_snapshot(b"\xff\xd8\xff\xd9")
+    recorder.record("sessionStarted", "Windows test started")
+    recorder.record("screenCaptured", "Captured monitor", latency_ms=28, snapshot_file_name=snap_name)
+
+    sessions = TraceLoader.list_sessions(tmp_path)
+    assert len(sessions) == 1
+    assert sessions[0].event_count == 2
+
+    rc = eval_cli_main(["bench", str(recorder.session_directory), "--provider", "mock"])
+    assert rc == 0
+    captured = capsys.readouterr().out
+    assert "Summary: valid=1/1" in captured

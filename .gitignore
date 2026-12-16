@@ -1,0 +1,15 @@
+.DS_Store
+.build/
+.swiftpm/
+build/
+dist/
+*.xcodeproj
+DerivedData/
+.env
+.env.local
+traces/
+.venv/
+__pycache__/
+.pytest_cache/
+*.pyc
+*.egg-info/
