@@ -191,6 +191,94 @@ public enum WorkerProviderFactory {
             return OpenAICompatibleWorkerProvider(endpoint: config, credentialStore: credentialStore)
         }
     }
+
+    /// Queries the configured Worker provider's `/models` endpoint (using Keychain or Env key)
+    /// to list currently accessible models / endpoints (e.g., Volcengine Ark `ep-...` or Doubao Seed models).
+    public static func discoverAvailableModels(
+        config: ProviderEndpointConfig,
+        credentialStore: CredentialStore = KeychainCredentialStore()
+    ) async throws -> [String] {
+        switch config.kind {
+        case .gemini:
+            guard let apiKey = credentialStore.apiKey(for: .gemini), !apiKey.isEmpty else {
+                throw WorkerProviderError.missingAPIKey(.gemini)
+            }
+            let base = (config.baseURL?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+                ? config.baseURL!.trimmingCharacters(in: .whitespacesAndNewlines)
+                : "https://generativelanguage.googleapis.com")
+                .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            guard let url = URL(string: "\(base)/v1beta/models?key=\(apiKey)&pageSize=100") else {
+                throw WorkerProviderError.invalidBaseURL(base)
+            }
+            var req = URLRequest(url: url)
+            req.timeoutInterval = 12.0
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                throw WorkerProviderError.httpError(statusCode: http.statusCode, body: String(data: data, encoding: .utf8) ?? "")
+            }
+            guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let models = root["models"] as? [[String: Any]] else {
+                return []
+            }
+            return models.compactMap { m -> String? in
+                let methods = (m["supportedGenerationMethods"] as? [String]) ?? []
+                guard methods.contains("generateContent"),
+                      let raw = m["name"] as? String else { return nil }
+                let name = raw.replacingOccurrences(of: "models/", with: "")
+                if name.contains("tts") || name.contains("embedding") || name.contains("live") || name.contains("imagen") || name.contains("veo") {
+                    return nil
+                }
+                return name
+            }.sorted()
+
+        case .doubao, .openAICompatible:
+            let defaultBase = config.kind == .doubao
+                ? ProviderEndpointConfig.defaultDoubaoArkBaseURL
+                : "https://api.openai.com/v1"
+            let base = (config.baseURL?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+                ? config.baseURL!.trimmingCharacters(in: .whitespacesAndNewlines)
+                : defaultBase)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            let apiKey = credentialStore.apiKey(for: config.kind)
+            let isLocal = base.contains("localhost") || base.contains("127.0.0.1")
+            if !isLocal, (apiKey == nil || apiKey?.isEmpty == true) {
+                throw WorkerProviderError.missingAPIKey(config.kind)
+            }
+            guard let url = URL(string: "\(base)/models") else {
+                throw WorkerProviderError.invalidBaseURL("\(base)/models")
+            }
+            var req = URLRequest(url: url)
+            req.timeoutInterval = 12.0
+            if let apiKey, !apiKey.isEmpty {
+                req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+            }
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                throw WorkerProviderError.httpError(statusCode: http.statusCode, body: String(data: data, encoding: .utf8) ?? "")
+            }
+            guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let list = root["data"] as? [[String: Any]] else {
+                return []
+            }
+            let ids = list.compactMap { $0["id"] as? String }
+            // Rank vision / seed / ui-tars / custom ep- endpoints first for quick picking.
+            return ids.sorted { a, b in
+                let score: (String) -> Int = { s in
+                    let l = s.lowercased()
+                    if l.hasPrefix("ep-") { return 0 }
+                    if l.contains("ui-tars") { return 1 }
+                    if l.contains("vision") { return 2 }
+                    if l.contains("seed-2") || l.contains("seed-1-6") || l.contains("seed-1.6") { return 3 }
+                    return 4
+                }
+                let sa = score(a), sb = score(b)
+                return sa != sb ? sa < sb : a < b
+            }
+
+        case .anthropic:
+            return ["claude-sonnet-4-20250514", "claude-3-7-sonnet-latest", "claude-3-5-haiku-latest"]
+        }
+    }
 }
 
 // MARK: - 1. Gemini Worker Adapter
@@ -442,30 +530,91 @@ public struct OpenAICompatibleWorkerProvider: WorkerModelProvider {
             ])
         }
 
-        let (data, latencyMs) = try await postChatCompletion(
-            url: url,
-            apiKey: apiKey,
-            contentParts: contentParts,
-            includeResponseFormat: true
-        )
+        let primary = endpoint.model.trimmingCharacters(in: .whitespacesAndNewlines)
+        var candidates = [primary]
+        var expandedDoubaoFallbacks = false
+        var lastError: Error?
+        var index = 0
 
-        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let choices = json["choices"] as? [[String: Any]],
-              let message = choices.first?["message"] as? [String: Any],
-              let text = message["content"] as? String else {
-            throw WorkerProviderError.malformedModelJSON(String(data: data, encoding: .utf8) ?? "")
+        while index < candidates.count {
+            let candidateModel = candidates[index]
+            do {
+                let (data, latencyMs) = try await postChatCompletion(
+                    url: url,
+                    apiKey: apiKey,
+                    model: candidateModel,
+                    contentParts: contentParts,
+                    includeResponseFormat: true
+                )
+                guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let choices = json["choices"] as? [[String: Any]],
+                      let message = choices.first?["message"] as? [String: Any],
+                      let text = message["content"] as? String else {
+                    throw WorkerProviderError.malformedModelJSON(String(data: data, encoding: .utf8) ?? "")
+                }
+                var step = try WorkerResponseParser.parseStep(from: text, latencyMs: latencyMs)
+                if index > 0 {
+                    let note = "[Fallback: \(candidateModel)]"
+                    step.thought = step.thought.isEmpty ? note : "\(note) \(step.thought)"
+                }
+                return step
+            } catch let WorkerProviderError.httpError(code, body) {
+                lastError = WorkerProviderError.httpError(statusCode: code, body: body)
+                if credentialKind == .doubao && code == 404 {
+                    if !expandedDoubaoFallbacks {
+                        expandedDoubaoFallbacks = true
+                        let discovered = (try? await WorkerProviderFactory.discoverAvailableModels(
+                            config: endpoint,
+                            credentialStore: credentialStore
+                        )) ?? []
+                        for m in discovered where !candidates.contains(m) {
+                            candidates.append(m)
+                        }
+                        for m in Self.knownDoubaoVisionFallbacks where !candidates.contains(m) {
+                            candidates.append(m)
+                        }
+                    }
+                    if index + 1 < candidates.count {
+                        index += 1
+                        continue
+                    }
+                    throw WorkerProviderError.httpError(
+                        statusCode: 404,
+                        body: "模型「\(endpoint.model)」未在当前火山方舟账号开通。请前往「模型与设置」点击「检测可用模型」，或在火山方舟控制台「在线推理」复制你的接入点 ID (ep-xxxx) / 在「开通管理」开通豆包视觉模型。"
+                    )
+                }
+                throw WorkerProviderError.httpError(statusCode: code, body: body)
+            } catch {
+                throw error
+            }
         }
-        return try WorkerResponseParser.parseStep(from: text, latencyMs: latencyMs)
+
+        throw lastError ?? WorkerProviderError.httpError(statusCode: 404, body: "No accessible model found.")
     }
+
+    private static let knownDoubaoVisionFallbacks: [String] = [
+        "doubao-seed-2-0-pro-260215",
+        "doubao-seed-2-0-lite-260215",
+        "doubao-seed-2-0-mini-260215",
+        "doubao-seed-1-8-251228",
+        "doubao-seed-1-6-vision-250815",
+        "doubao-seed-1-6-251015",
+        "doubao-seed-1-6-250615",
+        "doubao-seed-1-6-flash-250828",
+        "doubao-1-5-thinking-vision-pro-250428",
+        "doubao-1-5-ui-tars-250428",
+        "doubao-1-5-vision-pro-250328",
+    ]
 
     private func postChatCompletion(
         url: URL,
         apiKey: String?,
+        model: String,
         contentParts: [[String: Any]],
         includeResponseFormat: Bool
     ) async throws -> (Data, Int) {
         var body: [String: Any] = [
-            "model": endpoint.model,
+            "model": model,
             "messages": [
                 ["role": "user", "content": contentParts],
             ],
@@ -507,6 +656,7 @@ public struct OpenAICompatibleWorkerProvider: WorkerModelProvider {
                 return try await postChatCompletion(
                     url: url,
                     apiKey: apiKey,
+                    model: model,
                     contentParts: contentParts,
                     includeResponseFormat: false
                 )

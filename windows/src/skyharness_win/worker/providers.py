@@ -408,20 +408,52 @@ class OpenAICompatibleWorkerProvider:
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
 
-        payload, latency_ms = await self._post_chat(url, headers, content, include_response_format=True)
-        text = payload["choices"][0]["message"]["content"]
-        return WorkerResponseParser.parse_step(text, latency_ms)
+        candidates = [self.endpoint.model.strip()]
+        if self._credential_kind == ProviderKind.DOUBAO:
+            for fb in (
+                "doubao-seed-1-6-vision-250815",
+                "doubao-seed-1-6-251015",
+                "doubao-seed-1-6-250615",
+                "doubao-seed-1-6-flash-250828",
+                "doubao-1-5-thinking-vision-pro-250428",
+                "doubao-1-5-ui-tars-250428",
+                "doubao-1-5-vision-pro-250328",
+                "doubao-seed-2-0-pro-260215",
+                "doubao-seed-2-0-lite-260215",
+            ):
+                if fb not in candidates:
+                    candidates.append(fb)
+
+        last_err: Exception | None = None
+        for idx, model_id in enumerate(candidates):
+            try:
+                payload, latency_ms = await self._post_chat(
+                    url, headers, model_id, content, include_response_format=True
+                )
+                text = payload["choices"][0]["message"]["content"]
+                step = WorkerResponseParser.parse_step(text, latency_ms)
+                if idx > 0:
+                    note = f"[Fallback: {model_id}]"
+                    step.thought = f"{note} {step.thought}".strip()
+                return step
+            except RuntimeError as exc:
+                last_err = exc
+                if self._credential_kind == ProviderKind.DOUBAO and "HTTP 404" in str(exc) and idx + 1 < len(candidates):
+                    continue
+                raise
+        raise last_err or RuntimeError("No accessible model found.")
 
     async def _post_chat(
         self,
         url: str,
         headers: dict[str, str],
+        model_id: str,
         content: list[dict[str, Any]],
         *,
         include_response_format: bool,
     ) -> tuple[dict[str, Any], int]:
         body: dict[str, Any] = {
-            "model": self.endpoint.model,
+            "model": model_id,
             "messages": [{"role": "user", "content": content}],
         }
         if include_response_format:
@@ -441,7 +473,7 @@ class OpenAICompatibleWorkerProvider:
         if not (200 <= resp.status_code < 300):
             low = resp.text.lower()
             if resp.status_code == 400 and include_response_format and ("response_format" in low or "json_object" in low):
-                return await self._post_chat(url, headers, content, include_response_format=False)
+                return await self._post_chat(url, headers, model_id, content, include_response_format=False)
             raise RuntimeError(
                 f"Provider HTTP {resp.status_code}: {WorkerRetryPolicy.extract_readable_error(resp.text)}"
             )

@@ -67,6 +67,9 @@ public final class SkyAppController: ObservableObject {
     @Published public var traceSessions: [TraceSessionSummary] = []
     @Published public var selectedTraceEvents: [TraceEvent] = []
     @Published public var selectedTraceDirectory: URL?
+    @Published public var discoveredWorkerModels: [String] = []
+    @Published public var isDiscoveringModels: Bool = false
+    @Published public var modelDiscoveryHint: String?
 
     public var allPermissionsGranted: Bool {
         screenRecordingGranted && accessibilityGranted && microphoneGranted
@@ -1202,6 +1205,37 @@ public final class SkyAppController: ObservableObject {
 
     public func hasAPIKey(for provider: ProviderKind) -> Bool {
         credentialStore.apiKey(for: provider) != nil
+    }
+
+    public func discoverWorkerModels() {
+        guard !isDiscoveringModels else { return }
+        isDiscoveringModels = true
+        modelDiscoveryHint = nil
+        let workerCfg = config.workerProvider
+        let creds = credentialStore
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let models = try await WorkerProviderFactory.discoverAvailableModels(
+                    config: workerCfg,
+                    credentialStore: creds
+                )
+                self.discoveredWorkerModels = Array(models.prefix(16))
+                if models.isEmpty {
+                    self.modelDiscoveryHint = self.resolvedLanguage == .zhHans
+                        ? "接口未返回模型列表，请直接从控制台「在线推理」复制接入点 ID (ep-xxxx) 填入上方输入框。"
+                        : "No models returned by /models; paste your Endpoint ID (ep-xxxx) or model ID directly."
+                } else {
+                    self.modelDiscoveryHint = self.resolvedLanguage == .zhHans
+                        ? "检测到 \(models.count) 个可用模型/接入点，点击下方标签即可一键选用："
+                        : "Found \(models.count) models; click a chip to select:"
+                }
+            } catch {
+                self.discoveredWorkerModels = []
+                self.modelDiscoveryHint = error.localizedDescription
+            }
+            self.isDiscoveringModels = false
+        }
     }
 
     public func saveAPIKey(_ key: String, for provider: ProviderKind) {

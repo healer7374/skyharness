@@ -908,6 +908,34 @@ private struct AuroraSettingsView: View {
                                     : "OpenRouter / Ollama / Gateway URL"
                             )
                         }
+                        HStack(spacing: 8) {
+                            Button(
+                                controller.isDiscoveringModels
+                                    ? (controller.resolvedLanguage == .zhHans ? "正在检测..." : "Checking...")
+                                    : (controller.resolvedLanguage == .zhHans ? "检测当前 Key 可用模型" : "Detect Available Models")
+                            ) {
+                                controller.discoverWorkerModels()
+                            }
+                            .disabled(controller.isDiscoveringModels)
+                            .buttonStyle(AuroraPillButtonStyle(tone: .neutral, theme: theme))
+
+                            if let hint = controller.modelDiscoveryHint {
+                                Text(hint)
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(theme.textSecondary)
+                                    .lineLimit(2)
+                            }
+                            Spacer()
+                        }
+                        if !controller.discoveredWorkerModels.isEmpty {
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 6) {
+                                    ForEach(controller.discoveredWorkerModels, id: \.self) { modelID in
+                                        modelChip(modelID)
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -955,6 +983,28 @@ private struct AuroraSettingsView: View {
             }
             .padding(16)
         }
+    }
+
+    private func modelChip(_ modelID: String) -> some View {
+        let isSelected = controller.config.workerProvider.model == modelID
+        return Button {
+            controller.config.workerProvider.model = modelID
+        } label: {
+            Text(modelID)
+                .font(.system(size: 11, weight: .medium, design: .monospaced))
+                .foregroundStyle(isSelected ? theme.textPrimary : theme.textSecondary)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(isSelected ? theme.auroraIce.opacity(0.24) : theme.inputBackground)
+                        .overlay(
+                            Capsule(style: .continuous)
+                                .stroke(isSelected ? theme.auroraIce.opacity(0.6) : theme.borderSubtle, lineWidth: 0.9)
+                        )
+                )
+        }
+        .buttonStyle(.plain)
     }
 
     private func sectionHeader(_ title: String, icon: String) -> some View {
