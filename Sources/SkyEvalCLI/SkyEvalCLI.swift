@@ -1,5 +1,6 @@
 import Foundation
 import SkyCore
+import SkyLive
 import SkyTrace
 import SkyWorker
 
@@ -56,6 +57,9 @@ struct SkyEvalCLI {
                 let configured = store.apiKey(for: provider) != nil
                 print("  - \(provider.displayName) (\(provider.environmentVariableName)): \(configured ? "configured" : "missing")")
             }
+
+        case "verify-gemini":
+            await verifyGeminiConnectivity(args: Array(args.dropFirst()))
 
         default:
             printUsage()
@@ -166,6 +170,99 @@ struct SkyEvalCLI {
         return args[idx + 1]
     }
 
+    private static func verifyGeminiConnectivity(args: [String]) async {
+        let store = KeychainCredentialStore()
+        guard let apiKey = store.apiKey(for: .gemini), !apiKey.isEmpty else {
+            fputs("Gemini API key is missing. Save it in SkyHarness -> Models & Keys or export GEMINI_API_KEY.\n", stderr)
+            exit(1)
+        }
+        let baseURL = (optionValue("--base-url", in: args) ?? "https://generativelanguage.googleapis.com")
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let url = URL(string: "\(baseURL)/v1beta/models?key=\(apiKey)&pageSize=100") else {
+            fputs("Invalid base URL: \(baseURL)\n", stderr)
+            exit(1)
+        }
+
+        let started = Date()
+        do {
+            let (data, response) = try await URLSession.shared.data(from: url)
+            let latencyMs = Int(Date().timeIntervalSince(started) * 1000)
+            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                let body = String(data: data, encoding: .utf8) ?? ""
+                fputs("Gemini API returned HTTP \(http.statusCode) (\(latencyMs)ms): \(body.prefix(300))\n", stderr)
+                exit(1)
+            }
+            guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let models = root["models"] as? [[String: Any]] else {
+                fputs("Unexpected response format from Gemini API.\n", stderr)
+                exit(1)
+            }
+
+            var allNames: Set<String> = []
+            var liveModels: [String] = []
+            var gemini4And38Workers: [String] = []
+            for model in models {
+                let rawName = (model["name"] as? String) ?? ""
+                let shortName = rawName.replacingOccurrences(of: "models/", with: "")
+                allNames.insert(shortName)
+                let methods = (model["supportedGenerationMethods"] as? [String]) ?? []
+                if methods.contains("bidiGenerateContent") || shortName.contains("live") || shortName.contains("native-audio") {
+                    liveModels.append(shortName)
+                }
+                if methods.contains("generateContent"),
+                   (shortName.contains("gemini-4") || shortName.contains("gemini-3.8") || shortName.contains("computer-use")) {
+                    gemini4And38Workers.append(shortName)
+                }
+            }
+
+            let savedCfg = ConfigurationStore().load()
+            let liveOK = allNames.contains(savedCfg.liveProvider.model)
+            let workerOK = allNames.contains(savedCfg.workerProvider.model)
+
+            print("✓ Gemini API connected successfully (\(latencyMs)ms, \(models.count) models visible)")
+            print("Configured Live model '\(savedCfg.liveProvider.model)': \(liveOK ? "AVAILABLE" : "NOT FOUND")")
+            print("Configured Worker model '\(savedCfg.workerProvider.model)': \(workerOK ? "AVAILABLE" : "NOT FOUND")")
+            print("Live (BidiGenerateContent) models (\(liveModels.count)):")
+            for m in liveModels.sorted() {
+                print("  - \(m)")
+            }
+            print("Gemini 4 / 3.8 / Computer-Use Worker models (\(gemini4And38Workers.count)):")
+            for m in gemini4And38Workers.sorted() {
+                print("  - \(m)")
+            }
+
+            // Real WebSocket setup handshake check against configured Live model
+            let wsBase = baseURL
+                .replacingOccurrences(of: "https://", with: "wss://")
+                .replacingOccurrences(of: "http://", with: "ws://")
+            let wsURLString = "\(wsBase)/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=\(apiKey)"
+            if let wsURL = URL(string: wsURLString) {
+                print("Testing real WebSocket setup handshake with '\(savedCfg.liveProvider.model)'...")
+                let wsTask = URLSession(configuration: .default).webSocketTask(with: wsURL)
+                wsTask.resume()
+                let client = GeminiLiveClient(endpoint: savedCfg.liveProvider, credentialStore: store)
+                let setupText = try client.buildSetupPayloadJSON(
+                    systemInstruction: GeminiLiveClient.defaultSystemInstruction(mode: .guide)
+                )
+                try await wsTask.send(.string(setupText))
+                let reply = try await wsTask.receive()
+                switch reply {
+                case .string(let s):
+                    print("✓ Live WebSocket handshake reply: \(s.prefix(200))")
+                case .data(let d):
+                    let preview = String(data: d, encoding: .utf8) ?? "<binary \(d.count) bytes>"
+                    print("✓ Live WebSocket handshake reply: \(preview.prefix(200))")
+                @unknown default:
+                    print("✓ Live WebSocket handshake received unknown frame")
+                }
+                wsTask.cancel(with: .normalClosure, reason: nil)
+            }
+        } catch {
+            fputs("Network error connecting to Gemini API: \(error.localizedDescription)\n", stderr)
+            exit(1)
+        }
+    }
+
     private static func printUsage() {
         print("""
         skyharness-eval — Offline trace inspection & model benchmark harness
@@ -179,6 +276,7 @@ struct SkyEvalCLI {
             --base-url <custom-url>
             --goal "<task goal>"
           check-config                    Verify Gemini / Anthropic / OpenAI-Compatible credentials
+          verify-gemini [--base-url <url>] Test Gemini API connectivity & list available Live/Worker models
         """)
     }
 }

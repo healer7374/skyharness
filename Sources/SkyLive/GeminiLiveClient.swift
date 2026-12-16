@@ -371,6 +371,35 @@ public actor GeminiLiveClient: RealtimeSessionProvider {
         return url
     }
 
+    public nonisolated func buildSetupPayloadJSON(systemInstruction: String, resumptionHandle: String? = nil) throws -> String {
+        let modelPath = endpoint.model.hasPrefix("models/") ? endpoint.model : "models/\(endpoint.model)"
+        var resumptionConfig: [String: Any] = [:]
+        if let resumptionHandle, !resumptionHandle.isEmpty {
+            resumptionConfig["handle"] = resumptionHandle
+        }
+        let payload: [String: Any] = [
+            "setup": [
+                "model": modelPath,
+                "generationConfig": [
+                    "responseModalities": ["AUDIO"],
+                ],
+                "sessionResumption": resumptionConfig,
+                "inputAudioTranscription": [String: Any](),
+                "outputAudioTranscription": [String: Any](),
+                "systemInstruction": [
+                    "parts": [["text": systemInstruction]],
+                ],
+                "tools": [
+                    [
+                        "functionDeclarations": Self.toolDeclarations(),
+                    ],
+                ],
+            ],
+        ]
+        let data = try JSONSerialization.data(withJSONObject: payload)
+        return String(data: data, encoding: .utf8) ?? "{}"
+    }
+
     public func buildSetupPayload(systemInstruction: String, resumptionHandle: String? = nil) -> [String: Any] {
         let modelPath = endpoint.model.hasPrefix("models/") ? endpoint.model : "models/\(endpoint.model)"
         var resumptionConfig: [String: Any] = [:]

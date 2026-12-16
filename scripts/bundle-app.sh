@@ -67,10 +67,15 @@ EOF
 
 SIGN_IDENTITY="${SKYHARNESS_SIGN_IDENTITY:-}"
 if [[ -z "${SIGN_IDENTITY}" ]]; then
-  # Reuse an existing local self-signed or Apple Development identity if present so macOS
-  # TCC permissions (Accessibility / Screen Recording) survive rebuilds.
+  # Prefer a stable local Apple Development or SkyHarness Local Dev identity so macOS
+  # TCC permissions (Accessibility / Screen Recording / Microphone) persist across rebuilds.
   if security find-identity -v -p codesigning 2>/dev/null | grep -q "SkyHarness Local Dev"; then
     SIGN_IDENTITY="SkyHarness Local Dev"
+  else
+    APPLE_DEV_ID="$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*"Apple Development: /Apple Development: /p' | sed 's/".*//' | head -n 1 || true)"
+    if [[ -n "${APPLE_DEV_ID}" ]]; then
+      SIGN_IDENTITY="${APPLE_DEV_ID}"
+    fi
   fi
 fi
 

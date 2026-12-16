@@ -84,6 +84,7 @@ let package = Package(
             name: "SkyEvalCLI",
             dependencies: [
                 "SkyCore",
+                "SkyLive",
                 "SkyWorker",
                 "SkyTrace",
             ]
