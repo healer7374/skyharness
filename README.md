@@ -30,3 +30,8 @@ uv sync --extra desktop --extra windows --extra dev
 uv run pytest
 uv run skyharness-win
 ```
+
+## Security & License
+- **License**: Released under the [MIT License](LICENSE) (`Copyright (c) 2026 healer7374`). Note that the optional Windows desktop UI uses PySide6 (`LGPL-3.0`); see [SECURITY.md](SECURITY.md) for binary redistribution notes.
+- **Safety Notice**: SkyHarness can synthesize desktop input when `Act` mode is enabled. Always test new models/prompts in `Guide` or `Dry-Run` mode first and review [SECURITY.md](SECURITY.md).
+
