@@ -104,37 +104,37 @@ class GeminiLiveClient:
                 break
             yield item
 
+    @staticmethod
+    def build_audio_input_payload(pcm16_data: bytes) -> dict[str, Any]:
+        return {
+            "realtimeInput": {
+                "audio": {
+                    "mimeType": "audio/pcm;rate=16000",
+                    "data": base64.b64encode(pcm16_data).decode("ascii"),
+                }
+            }
+        }
+
+    @staticmethod
+    def build_video_input_payload(jpeg_data: bytes) -> dict[str, Any]:
+        return {
+            "realtimeInput": {
+                "video": {
+                    "mimeType": "image/jpeg",
+                    "data": base64.b64encode(jpeg_data).decode("ascii"),
+                }
+            }
+        }
+
     async def send_audio_pcm(self, pcm16_data: bytes) -> None:
         if self._ws is None or not self._setup_complete:
             return
-        await self._send_json(
-            {
-                "realtimeInput": {
-                    "mediaChunks": [
-                        {
-                            "mimeType": "audio/pcm;rate=16000",
-                            "data": base64.b64encode(pcm16_data).decode("ascii"),
-                        }
-                    ]
-                }
-            }
-        )
+        await self._send_json(self.build_audio_input_payload(pcm16_data))
 
     async def send_video_frame_jpeg(self, jpeg_data: bytes) -> None:
         if self._ws is None or not self._setup_complete:
             return
-        await self._send_json(
-            {
-                "realtimeInput": {
-                    "mediaChunks": [
-                        {
-                            "mimeType": "image/jpeg",
-                            "data": base64.b64encode(jpeg_data).decode("ascii"),
-                        }
-                    ]
-                }
-            }
-        )
+        await self._send_json(self.build_video_input_payload(jpeg_data))
 
     async def send_activity_signal(self, active: bool) -> None:
         key = "activityStart" if active else "activityEnd"

@@ -14,10 +14,80 @@ public enum WorkerProviderError: Error, LocalizedError, Sendable {
         case .invalidBaseURL(let raw):
             return "Invalid provider base URL: \(raw)"
         case .httpError(let code, let body):
-            return "Provider HTTP error \(code): \(body.prefix(240))"
+            return "Provider HTTP \(code): \(WorkerRetryPolicy.extractReadableErrorMessage(from: body))"
         case .malformedModelJSON(let raw):
             return "Could not parse worker action JSON: \(raw.prefix(240))"
         }
+    }
+}
+
+/// Pure, unit-testable retry & model fallback policy for Worker LLM calls.
+public enum WorkerRetryPolicy {
+    public static let defaultGeminiFallbackModels: [String] = [
+        "gemini-3.5-flash-lite",
+        "gemini-3.8-flash",
+        "gemini-3.7-flash",
+    ]
+
+    public static func isTransientHTTPStatus(_ statusCode: Int) -> Bool {
+        statusCode == 429 || statusCode == 502 || statusCode == 503 || statusCode == 504
+    }
+
+    public static func shouldTryFallbackModel(forStatusCode statusCode: Int) -> Bool {
+        statusCode == 404 || isTransientHTTPStatus(statusCode)
+    }
+
+    public static func shouldTryFallbackModel(for error: Error) -> Bool {
+        if case let WorkerProviderError.httpError(code, _) = error {
+            return shouldTryFallbackModel(forStatusCode: code)
+        }
+        let nsErr = error as NSError
+        if nsErr.domain == NSURLErrorDomain,
+           nsErr.code == NSURLErrorTimedOut || nsErr.code == NSURLErrorNetworkConnectionLost || nsErr.code == NSURLErrorCannotConnectToHost {
+            return true
+        }
+        return false
+    }
+
+    /// Returns ordered unique candidate Gemini models to attempt for a request.
+    /// Custom non-Google proxy baseURLs only attempt the explicitly configured model.
+    public static func geminiCandidateModels(
+        primary: String,
+        baseURL: String?,
+        fallbacks: [String] = defaultGeminiFallbackModels
+    ) -> [String] {
+        let trimmedPrimary = primary.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectivePrimary = trimmedPrimary.isEmpty ? "gemini-4-hydrogen" : trimmedPrimary
+        let trimmedBase = (baseURL ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let isOfficialGoogle = trimmedBase.isEmpty || trimmedBase.contains("generativelanguage.googleapis.com")
+        guard isOfficialGoogle else {
+            return [effectivePrimary]
+        }
+        var ordered: [String] = [effectivePrimary]
+        for candidate in fallbacks where !ordered.contains(candidate) {
+            ordered.append(candidate)
+        }
+        return ordered
+    }
+
+    /// Extracts a concise single-line message from JSON provider error responses.
+    public static func extractReadableErrorMessage(from rawBody: String) -> String {
+        let trimmed = rawBody.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let data = trimmed.data(using: .utf8),
+           let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            if let errObj = root["error"] as? [String: Any],
+               let msg = errObj["message"] as? String, !msg.isEmpty {
+                return String(msg.prefix(200))
+            }
+            if let msg = root["message"] as? String, !msg.isEmpty {
+                return String(msg.prefix(200))
+            }
+        }
+        let singleLine = trimmed
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        return String(singleLine.prefix(200))
     }
 }
 
@@ -126,10 +196,6 @@ public struct GeminiWorkerProvider: WorkerModelProvider {
         }
         let base = (endpoint.baseURL?.isEmpty == false ? endpoint.baseURL! : "https://generativelanguage.googleapis.com")
             .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        let urlString = "\(base)/v1beta/models/\(endpoint.model):generateContent?key=\(apiKey)"
-        guard let url = URL(string: urlString) else {
-            throw WorkerProviderError.invalidBaseURL(urlString)
-        }
 
         var parts: [[String: Any]] = [
             ["text": WorkerResponseParser.buildUserPrompt(for: observation)],
@@ -147,11 +213,69 @@ public struct GeminiWorkerProvider: WorkerModelProvider {
             "contents": [["role": "user", "parts": parts]],
             "generationConfig": ["responseMimeType": "application/json"],
         ]
+        let encodedBody = try JSONSerialization.data(withJSONObject: body)
+
+        let candidates = WorkerRetryPolicy.geminiCandidateModels(
+            primary: endpoint.model,
+            baseURL: endpoint.baseURL
+        )
+        var lastError: Error?
+
+        for (index, candidateModel) in candidates.enumerated() {
+            let maxAttempts = (candidates.count == 1) ? 2 : 1
+            for attempt in 1...maxAttempts {
+                do {
+                    var step = try await invokeGeminiModel(
+                        candidateModel,
+                        base: base,
+                        apiKey: apiKey,
+                        encodedBody: encodedBody,
+                        timeoutSeconds: index == 0 ? 12.0 : 18.0
+                    )
+                    if index > 0 {
+                        let note = "[Fallback: \(candidateModel)]"
+                        step.thought = step.thought.isEmpty ? note : "\(note) \(step.thought)"
+                    }
+                    return step
+                } catch {
+                    lastError = error
+                    if case let WorkerProviderError.httpError(code, _) = error {
+                        if code == 401 || code == 403 {
+                            throw error
+                        }
+                        if attempt < maxAttempts && (code == 503 || code == 502 || code == 504) {
+                            try? await Task.sleep(nanoseconds: 800_000_000)
+                            continue
+                        }
+                    }
+                    if WorkerRetryPolicy.shouldTryFallbackModel(for: error) {
+                        break // Advance to next fallback model
+                    }
+                    throw error
+                }
+            }
+        }
+
+        throw lastError ?? WorkerProviderError.httpError(statusCode: 503, body: "All Gemini worker models are currently unavailable.")
+    }
+
+    private func invokeGeminiModel(
+        _ modelName: String,
+        base: String,
+        apiKey: String,
+        encodedBody: Data,
+        timeoutSeconds: TimeInterval
+    ) async throws -> WorkerStepResult {
+        let urlString = "\(base)/v1beta/models/\(modelName):generateContent?key=\(apiKey)"
+        guard let url = URL(string: urlString) else {
+            throw WorkerProviderError.invalidBaseURL(urlString)
+        }
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
+        request.timeoutInterval = timeoutSeconds
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        request.httpBody = encodedBody
 
         let started = Date()
         let (data, response) = try await URLSession.shared.data(for: request)
@@ -220,23 +344,36 @@ public struct AnthropicWorkerProvider: WorkerModelProvider {
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
+        request.timeoutInterval = 30.0
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue(apiKey, forHTTPHeaderField: "x-api-key")
         request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
 
-        let started = Date()
-        let (data, response) = try await URLSession.shared.data(for: request)
-        let latencyMs = Int(Date().timeIntervalSince(started) * 1000)
-
-        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-            throw WorkerProviderError.httpError(statusCode: http.statusCode, body: String(data: data, encoding: .utf8) ?? "")
+        var lastData = Data()
+        var lastResponse: URLResponse?
+        var latencyMs = 0
+        for attempt in 1...2 {
+            let started = Date()
+            let (data, response) = try await URLSession.shared.data(for: request)
+            latencyMs = Int(Date().timeIntervalSince(started) * 1000)
+            lastData = data
+            lastResponse = response
+            if let http = response as? HTTPURLResponse, WorkerRetryPolicy.isTransientHTTPStatus(http.statusCode), attempt < 2 {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                continue
+            }
+            break
         }
 
-        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+        if let http = lastResponse as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            throw WorkerProviderError.httpError(statusCode: http.statusCode, body: String(data: lastData, encoding: .utf8) ?? "")
+        }
+
+        guard let json = try JSONSerialization.jsonObject(with: lastData) as? [String: Any],
               let blocks = json["content"] as? [[String: Any]],
               let text = blocks.first(where: { ($0["type"] as? String) == "text" })?["text"] as? String else {
-            throw WorkerProviderError.malformedModelJSON(String(data: data, encoding: .utf8) ?? "")
+            throw WorkerProviderError.malformedModelJSON(String(data: lastData, encoding: .utf8) ?? "")
         }
         return try WorkerResponseParser.parseStep(from: text, latencyMs: latencyMs)
     }
@@ -290,25 +427,38 @@ public struct OpenAICompatibleWorkerProvider: WorkerModelProvider {
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
+        request.timeoutInterval = 30.0
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         if let apiKey, !apiKey.isEmpty {
             request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         }
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
 
-        let started = Date()
-        let (data, response) = try await URLSession.shared.data(for: request)
-        let latencyMs = Int(Date().timeIntervalSince(started) * 1000)
-
-        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-            throw WorkerProviderError.httpError(statusCode: http.statusCode, body: String(data: data, encoding: .utf8) ?? "")
+        var lastData = Data()
+        var lastResponse: URLResponse?
+        var latencyMs = 0
+        for attempt in 1...2 {
+            let started = Date()
+            let (data, response) = try await URLSession.shared.data(for: request)
+            latencyMs = Int(Date().timeIntervalSince(started) * 1000)
+            lastData = data
+            lastResponse = response
+            if let http = response as? HTTPURLResponse, WorkerRetryPolicy.isTransientHTTPStatus(http.statusCode), attempt < 2 {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                continue
+            }
+            break
         }
 
-        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+        if let http = lastResponse as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            throw WorkerProviderError.httpError(statusCode: http.statusCode, body: String(data: lastData, encoding: .utf8) ?? "")
+        }
+
+        guard let json = try JSONSerialization.jsonObject(with: lastData) as? [String: Any],
               let choices = json["choices"] as? [[String: Any]],
               let message = choices.first?["message"] as? [String: Any],
               let text = message["content"] as? String else {
-            throw WorkerProviderError.malformedModelJSON(String(data: data, encoding: .utf8) ?? "")
+            throw WorkerProviderError.malformedModelJSON(String(data: lastData, encoding: .utf8) ?? "")
         }
         return try WorkerResponseParser.parseStep(from: text, latencyMs: latencyMs)
     }

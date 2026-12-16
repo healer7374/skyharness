@@ -404,4 +404,32 @@ def test_windows_i18n_and_backward_compatible_config(tmp_path: Path) -> None:
     assert "#0B0F1A" in qss and "#38BDF8" in qss
 
 
+def test_gemini_live_realtime_input_payloads_and_worker_retry_policy() -> None:
+    from skyharness_win.worker.providers import WorkerRetryPolicy
+
+    audio_payload = GeminiLiveClient.build_audio_input_payload(b"\x01\x02\x03\x04")
+    assert "audio" in audio_payload["realtimeInput"]
+    assert "mediaChunks" not in audio_payload["realtimeInput"]
+    assert audio_payload["realtimeInput"]["audio"]["mimeType"] == "audio/pcm;rate=16000"
+
+    video_payload = GeminiLiveClient.build_video_input_payload(b"\xff\xd8\xff\xd9")
+    assert "video" in video_payload["realtimeInput"]
+    assert "mediaChunks" not in video_payload["realtimeInput"]
+    assert video_payload["realtimeInput"]["video"]["mimeType"] == "image/jpeg"
+
+    official = WorkerRetryPolicy.gemini_candidate_models("gemini-4-hydrogen", None)
+    assert official == ["gemini-4-hydrogen", "gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-3.7-flash"]
+
+    custom = WorkerRetryPolicy.gemini_candidate_models("custom-model", "https://proxy.local")
+    assert custom == ["custom-model"]
+
+    assert WorkerRetryPolicy.should_try_fallback(503) is True
+    assert WorkerRetryPolicy.should_try_fallback(404) is True
+    assert WorkerRetryPolicy.should_try_fallback(401) is False
+
+    raw_err = '{"error":{"code":503,"message":"High demand right now","status":"UNAVAILABLE"}}'
+    assert WorkerRetryPolicy.extract_readable_error(raw_err) == "High demand right now"
+
+
+
 

@@ -135,6 +135,8 @@ public final class SkyAppController: ObservableObject {
     private var traceRecorder: TraceRecorder?
     private var liveClient: GeminiLiveClient?
     private var liveEventTask: Task<Void, Never>?
+    private var audioSendTask: Task<Void, Never>?
+    private var audioSendContinuation: AsyncStream<Data>.Continuation?
     private var videoStreamTask: Task<Void, Never>?
     private var workerTask: Task<Void, Never>?
     private var latestGeometry: DisplayGeometry
@@ -327,13 +329,20 @@ public final class SkyAppController: ObservableObject {
                 try await client.connect(systemInstruction: instruction)
 
                 let initiallyMuted = self.config.voiceTriggerMode == .pushToTalk
+                let (audioStream, audioContinuation) = AsyncStream<Data>.makeStream(bufferingPolicy: .bufferingNewest(24))
+                self.audioSendContinuation = audioContinuation
+                self.audioSendTask?.cancel()
+                self.audioSendTask = Task {
+                    for await pcmChunk in audioStream {
+                        if Task.isCancelled { break }
+                        try? await client.sendAudioPCM(pcmChunk)
+                    }
+                }
                 let aecKind = try self.audioPipeline.start(
                     initiallyMuted: initiallyMuted,
                     monitoringMode: self.config.audioMonitoringMode
                 ) { pcmChunk in
-                    Task {
-                        try? await client.sendAudioPCM(pcmChunk)
-                    }
+                    audioContinuation.yield(pcmChunk)
                 }
 
                 self.startVideoStream(to: client)
@@ -368,8 +377,13 @@ public final class SkyAppController: ObservableObject {
     }
 
     public func stopLiveSession() {
+        flushTranscriptBuffers(userOnly: false)
         liveEventTask?.cancel()
         liveEventTask = nil
+        audioSendContinuation?.finish()
+        audioSendContinuation = nil
+        audioSendTask?.cancel()
+        audioSendTask = nil
         videoStreamTask?.cancel()
         videoStreamTask = nil
         audioPipeline.stop()
@@ -663,10 +677,16 @@ public final class SkyAppController: ObservableObject {
         guard !trimmed.isEmpty else { return }
 
         workerTask?.cancel()
+        activeErrorBanner = nil
         isWorkerRunning = true
         if !hudVisible { toggleHUD() }
         hudController.viewModel.sessionState = .runningWorkerTask
         hudController.viewModel.subtitle = "Worker: \(trimmed)"
+        appendTimeline(
+            .action,
+            title: resolvedLanguage == .zhHans ? "派发后台任务" : "Worker Task Dispatched",
+            detail: "\(trimmed) · \(config.workerProvider.model)"
+        )
         appendLog("Dispatched Worker task (\(config.workerProvider.kind.displayName)): \(trimmed)")
 
         let provider = WorkerProviderFactory.makeProvider(
@@ -749,8 +769,18 @@ public final class SkyAppController: ObservableObject {
             },
             onProgress: { [weak self] update in
                 await MainActor.run {
-                    self?.hudController.viewModel.subtitle = "Worker [\(update.stepIndex)]: \(update.message)"
-                    self?.appendLog("Worker [\(update.state.rawValue)]: \(update.message)")
+                    guard let self else { return }
+                    self.hudController.viewModel.subtitle = "Worker [\(update.stepIndex)]: \(update.message)"
+                    self.appendLog("Worker [\(update.state.rawValue)]: \(update.message)")
+                    if update.state == .running && update.stepIndex > 0 {
+                        self.appendTimeline(
+                            .action,
+                            title: self.resolvedLanguage == .zhHans
+                                ? "执行步骤 \(update.stepIndex)"
+                                : "Step \(update.stepIndex)",
+                            detail: update.message
+                        )
+                    }
                 }
             },
             traceRecorder: traceRecorder
@@ -769,12 +799,40 @@ public final class SkyAppController: ObservableObject {
             switch outcome {
             case .completed(let summary, let steps):
                 summaryText = "Worker completed in \(steps) steps: \(summary)"
+                self.activeErrorBanner = nil
+                self.appendTimeline(
+                    .action,
+                    title: self.resolvedLanguage == .zhHans
+                        ? "任务完成（\(steps) 步）"
+                        : "Worker Completed (\(steps) steps)",
+                    detail: summary
+                )
+                self.hudController.viewModel.subtitle = summary
             case .cancelled(let steps):
                 summaryText = "Worker cancelled after \(steps) steps."
+                self.appendTimeline(
+                    .system,
+                    title: self.resolvedLanguage == .zhHans ? "后台任务已取消" : "Worker Cancelled",
+                    detail: summaryText
+                )
             case .reachedMaxSteps(let steps):
                 summaryText = "Worker stopped at max steps (\(steps))."
+                self.appendTimeline(
+                    .system,
+                    title: self.resolvedLanguage == .zhHans ? "已达最大步数上限" : "Worker Reached Max Steps",
+                    detail: summaryText
+                )
             case .failed(let reason, let steps):
                 summaryText = "Worker failed at step \(steps): \(reason)"
+                self.activeErrorBanner = reason
+                self.appendTimeline(
+                    .error,
+                    title: self.resolvedLanguage == .zhHans
+                        ? "后台任务失败（第 \(steps) 步）"
+                        : "Worker Failed (Step \(steps))",
+                    detail: reason
+                )
+                self.hudController.viewModel.subtitle = reason
             }
             self.appendLog(summaryText)
             if self.isLiveSessionActive {

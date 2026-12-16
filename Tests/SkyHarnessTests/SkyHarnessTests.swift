@@ -576,4 +576,41 @@ struct SkyHarnessTests {
         gate.mode = .headset
         #expect(gate.shouldTransmitInput(micRMS: 0.03, at: 10.08, isOutputPlaying: true) == true)
     }
+
+    @Test("GeminiLiveClient encodes realtimeInput.audio and realtimeInput.video (not deprecated mediaChunks)")
+    func geminiLiveRealtimeInputEncoding() throws {
+        let pcm = Data([0x01, 0x02, 0x03, 0x04])
+        let audioJSON = try GeminiLiveClient.buildAudioInputPayloadJSON(pcm)
+        #expect(audioJSON.contains("\"audio\""))
+        #expect(audioJSON.contains("audio\\/pcm;rate=16000") || audioJSON.contains("audio/pcm;rate=16000"))
+        #expect(!audioJSON.contains("mediaChunks"))
+
+        let jpeg = Data([0xFF, 0xD8, 0xFF, 0xD9])
+        let videoJSON = try GeminiLiveClient.buildVideoInputPayloadJSON(jpeg)
+        #expect(videoJSON.contains("\"video\""))
+        #expect(videoJSON.contains("image\\/jpeg") || videoJSON.contains("image/jpeg"))
+        #expect(!videoJSON.contains("mediaChunks"))
+    }
+
+    @Test("WorkerRetryPolicy builds fallback chain for official Gemini endpoints and parses readable errors")
+    func workerRetryAndFallbackPolicy() {
+        let official = WorkerRetryPolicy.geminiCandidateModels(primary: "gemini-4-hydrogen", baseURL: nil)
+        #expect(official == ["gemini-4-hydrogen", "gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-3.7-flash"])
+
+        // Primary already in fallbacks is not duplicated
+        let deduped = WorkerRetryPolicy.geminiCandidateModels(primary: "gemini-3.8-flash", baseURL: "https://generativelanguage.googleapis.com")
+        #expect(deduped == ["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-3.7-flash"])
+
+        // Custom proxy URL stays on explicitly configured model
+        let custom = WorkerRetryPolicy.geminiCandidateModels(primary: "my-proxy-model", baseURL: "https://gateway.internal.local")
+        #expect(custom == ["my-proxy-model"])
+
+        #expect(WorkerRetryPolicy.shouldTryFallbackModel(forStatusCode: 503) == true)
+        #expect(WorkerRetryPolicy.shouldTryFallbackModel(forStatusCode: 429) == true)
+        #expect(WorkerRetryPolicy.shouldTryFallbackModel(forStatusCode: 404) == true)
+        #expect(WorkerRetryPolicy.shouldTryFallbackModel(forStatusCode: 401) == false)
+
+        let raw503 = #"{"error":{"code":503,"message":"This model is currently experiencing high demand.","status":"UNAVAILABLE"}}"#
+        #expect(WorkerRetryPolicy.extractReadableErrorMessage(from: raw503) == "This model is currently experiencing high demand.")
+    }
 }

@@ -108,34 +108,46 @@ public actor GeminiLiveClient: RealtimeSessionProvider {
         continuation.yield(.disconnected(reason: "Client disconnected"))
     }
 
-    public func sendAudioPCM(_ pcm16Data: Data) async throws {
-        guard webSocketTask != nil, isSetupComplete else { return }
-        let payload: [String: Any] = [
+    public static func buildAudioInputPayload(_ pcm16Data: Data) -> [String: Any] {
+        [
             "realtimeInput": [
-                "mediaChunks": [
-                    [
-                        "mimeType": "audio/pcm;rate=16000",
-                        "data": pcm16Data.base64EncodedString(),
-                    ],
+                "audio": [
+                    "mimeType": "audio/pcm;rate=16000",
+                    "data": pcm16Data.base64EncodedString(),
                 ],
             ],
         ]
-        try await sendJSON(payload)
+    }
+
+    public static func buildVideoInputPayload(_ jpegData: Data) -> [String: Any] {
+        [
+            "realtimeInput": [
+                "video": [
+                    "mimeType": "image/jpeg",
+                    "data": jpegData.base64EncodedString(),
+                ],
+            ],
+        ]
+    }
+
+    public nonisolated static func buildAudioInputPayloadJSON(_ pcm16Data: Data) throws -> String {
+        let data = try JSONSerialization.data(withJSONObject: buildAudioInputPayload(pcm16Data))
+        return String(data: data, encoding: .utf8) ?? "{}"
+    }
+
+    public nonisolated static func buildVideoInputPayloadJSON(_ jpegData: Data) throws -> String {
+        let data = try JSONSerialization.data(withJSONObject: buildVideoInputPayload(jpegData))
+        return String(data: data, encoding: .utf8) ?? "{}"
+    }
+
+    public func sendAudioPCM(_ pcm16Data: Data) async throws {
+        guard webSocketTask != nil, isSetupComplete else { return }
+        try await sendJSON(Self.buildAudioInputPayload(pcm16Data))
     }
 
     public func sendVideoFrameJPEG(_ jpegData: Data) async throws {
         guard webSocketTask != nil, isSetupComplete else { return }
-        let payload: [String: Any] = [
-            "realtimeInput": [
-                "mediaChunks": [
-                    [
-                        "mimeType": "image/jpeg",
-                        "data": jpegData.base64EncodedString(),
-                    ],
-                ],
-            ],
-        ]
-        try await sendJSON(payload)
+        try await sendJSON(Self.buildVideoInputPayload(jpegData))
     }
 
     /// Signals start/end of user speech in Push-to-Talk mode.

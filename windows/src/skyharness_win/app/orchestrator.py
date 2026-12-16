@@ -93,6 +93,8 @@ class SkyWindowsOrchestrator:
         self._state = LiveSessionState.IDLE
         self._live_client: GeminiLiveClient | None = None
         self._live_task: asyncio.Task[None] | None = None
+        self._audio_send_task: asyncio.Task[None] | None = None
+        self._audio_queue: asyncio.Queue[bytes] | None = None
         self._video_task: asyncio.Task[None] | None = None
         self._worker_task: asyncio.Task[None] | None = None
         self._pending_confirm_future: asyncio.Future[bool] | None = None
@@ -161,10 +163,31 @@ class SkyWindowsOrchestrator:
                 await client.connect(instruction)
 
                 initially_muted = self.config.voice_trigger_mode == VoiceTriggerMode.PUSH_TO_TALK
+                audio_q: asyncio.Queue[bytes] = asyncio.Queue(maxsize=24)
+                self._audio_queue = audio_q
+
+                def _enqueue_pcm(chunk: bytes) -> None:
+                    def _put_nowait() -> None:
+                        if audio_q.full():
+                            try:
+                                audio_q.get_nowait()
+                            except asyncio.QueueEmpty:
+                                pass
+                        try:
+                            audio_q.put_nowait(chunk)
+                        except asyncio.QueueFull:
+                            pass
+
+                    self.loop.call_soon_threadsafe(_put_nowait)
+
+                async def _audio_sender() -> None:
+                    while True:
+                        chunk = await audio_q.get()
+                        await client.send_audio_pcm(chunk)
+
+                self._audio_send_task = asyncio.create_task(_audio_sender())
                 self.audio.start(
-                    on_input_pcm16=lambda chunk: asyncio.run_coroutine_threadsafe(
-                        client.send_audio_pcm(chunk), self.loop
-                    ),
+                    on_input_pcm16=_enqueue_pcm,
                     initially_muted=initially_muted,
                 )
                 self._video_task = asyncio.create_task(self._video_loop(client))
@@ -190,6 +213,10 @@ class SkyWindowsOrchestrator:
         self._live_task = asyncio.create_task(_run())
 
     async def stop_live_session(self) -> None:
+        if self._audio_send_task:
+            self._audio_send_task.cancel()
+            self._audio_send_task = None
+        self._audio_queue = None
         if self._video_task:
             self._video_task.cancel()
             self._video_task = None
@@ -397,6 +424,8 @@ class SkyWindowsOrchestrator:
     async def start_worker_task(self, goal: str, notify_client: GeminiLiveClient | None = None) -> None:
         if self._worker_task:
             self._worker_task.cancel()
+        if self.callbacks.on_error_banner:
+            self.callbacks.on_error_banner(None)
         self.is_worker_running = True
         provider = WorkerProviderFactory.make_provider(self.config.worker_provider, self.credentials)
         self._update_hud(LiveSessionState.RUNNING_WORKER_TASK, f"Worker: {goal}")
@@ -453,6 +482,8 @@ class SkyWindowsOrchestrator:
             self.is_worker_running = False
             msg = f"Worker {outcome.kind} ({outcome.steps_executed} steps): {outcome.summary or outcome.reason or ''}"
             self.callbacks.on_log(msg)
+            if outcome.kind == "failed" and self.callbacks.on_error_banner:
+                self.callbacks.on_error_banner(outcome.reason or msg)
             if notify_client and self.is_live_active:
                 await notify_client.send_text_turn(f"[Background Worker Update] {msg}")
             self._update_hud(

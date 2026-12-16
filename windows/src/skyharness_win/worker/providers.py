@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import time
@@ -181,6 +182,57 @@ class WorkerProviderFactory:
         return OpenAICompatibleWorkerProvider(config, creds)
 
 
+class WorkerRetryPolicy:
+    """Pure, unit-testable retry and fallback policy matching macOS `SkyWorker.WorkerRetryPolicy`."""
+
+    DEFAULT_GEMINI_FALLBACKS: tuple[str, ...] = (
+        "gemini-3.5-flash-lite",
+        "gemini-3.8-flash",
+        "gemini-3.7-flash",
+    )
+
+    @staticmethod
+    def is_transient_http_status(status_code: int) -> bool:
+        return status_code in (429, 502, 503, 504)
+
+    @classmethod
+    def should_try_fallback(cls, status_code: int) -> bool:
+        return status_code == 404 or cls.is_transient_http_status(status_code)
+
+    @classmethod
+    def gemini_candidate_models(
+        cls,
+        primary: str,
+        base_url: str | None = None,
+        fallbacks: tuple[str, ...] = DEFAULT_GEMINI_FALLBACKS,
+    ) -> list[str]:
+        effective = (primary or "").strip() or "gemini-4-hydrogen"
+        trimmed_base = (base_url or "").strip().lower()
+        is_official = not trimmed_base or "generativelanguage.googleapis.com" in trimmed_base
+        if not is_official:
+            return [effective]
+        ordered = [effective]
+        for cand in fallbacks:
+            if cand not in ordered:
+                ordered.append(cand)
+        return ordered
+
+    @staticmethod
+    def extract_readable_error(raw_body: str) -> str:
+        trimmed = raw_body.strip()
+        try:
+            root = json.loads(trimmed)
+            if isinstance(root, dict):
+                err = root.get("error")
+                if isinstance(err, dict) and err.get("message"):
+                    return str(err["message"])[:200]
+                if root.get("message"):
+                    return str(root["message"])[:200]
+        except Exception:
+            pass
+        return " ".join(trimmed.split())[:200]
+
+
 class GeminiWorkerProvider:
     def __init__(self, endpoint: ProviderEndpointConfig, creds: CredentialStore) -> None:
         self.endpoint = endpoint
@@ -191,7 +243,6 @@ class GeminiWorkerProvider:
         if not api_key:
             raise RuntimeError("Missing GEMINI_API_KEY.")
         base = (self.endpoint.base_url or "https://generativelanguage.googleapis.com").rstrip("/")
-        url = f"{base}/v1beta/models/{self.endpoint.model}:generateContent?key={api_key}"
 
         parts: list[dict[str, Any]] = [{"text": WorkerResponseParser.build_user_prompt(observation)}]
         if observation.screenshot_jpeg:
@@ -207,14 +258,48 @@ class GeminiWorkerProvider:
             "contents": [{"role": "user", "parts": parts}],
             "generationConfig": {"responseMimeType": "application/json"},
         }
-        started = time.perf_counter()
-        async with httpx.AsyncClient(timeout=45.0) as client:
-            resp = await client.post(url, json=body)
-            resp.raise_for_status()
-            payload = resp.json()
-        latency_ms = int((time.perf_counter() - started) * 1000)
-        text = payload["candidates"][0]["content"]["parts"][0]["text"]
-        return WorkerResponseParser.parse_step(text, latency_ms)
+
+        candidates = WorkerRetryPolicy.gemini_candidate_models(self.endpoint.model, self.endpoint.base_url)
+        last_error: Exception | None = None
+
+        for idx, candidate_model in enumerate(candidates):
+            url = f"{base}/v1beta/models/{candidate_model}:generateContent?key={api_key}"
+            max_attempts = 2 if len(candidates) == 1 else 1
+            timeout = 12.0 if idx == 0 else 18.0
+            for attempt in range(1, max_attempts + 1):
+                try:
+                    started = time.perf_counter()
+                    async with httpx.AsyncClient(timeout=timeout) as client:
+                        resp = await client.post(url, json=body)
+                    latency_ms = int((time.perf_counter() - started) * 1000)
+                    if not (200 <= resp.status_code < 300):
+                        msg = WorkerRetryPolicy.extract_readable_error(resp.text)
+                        err = RuntimeError(f"Provider HTTP {resp.status_code}: {msg}")
+                        if resp.status_code in (401, 403):
+                            raise err
+                        if attempt < max_attempts and resp.status_code in (502, 503, 504):
+                            await asyncio.sleep(0.8)
+                            continue
+                        last_error = err
+                        if WorkerRetryPolicy.should_try_fallback(resp.status_code):
+                            break
+                        raise err
+
+                    payload = resp.json()
+                    text = payload["candidates"][0]["content"]["parts"][0]["text"]
+                    step = WorkerResponseParser.parse_step(text, latency_ms)
+                    if idx > 0:
+                        note = f"[Fallback: {candidate_model}]"
+                        step.thought = f"{note} {step.thought}".strip()
+                    return step
+                except httpx.TimeoutException as exc:
+                    last_error = RuntimeError(f"Gemini model {candidate_model} timed out: {exc}")
+                    break
+                except httpx.NetworkError as exc:
+                    last_error = exc
+                    break
+
+        raise last_error or RuntimeError("All Gemini worker models are currently unavailable.")
 
 
 class AnthropicWorkerProvider:
@@ -253,12 +338,23 @@ class AnthropicWorkerProvider:
             "max_tokens": 1024,
             "messages": [{"role": "user", "content": blocks}],
         }
-        started = time.perf_counter()
-        async with httpx.AsyncClient(timeout=45.0) as client:
-            resp = await client.post(url, headers=headers, json=body)
-            resp.raise_for_status()
-            payload = resp.json()
-        latency_ms = int((time.perf_counter() - started) * 1000)
+        resp: httpx.Response | None = None
+        latency_ms = 0
+        for attempt in range(1, 3):
+            started = time.perf_counter()
+            async with httpx.AsyncClient(timeout=30.0) as client:
+                resp = await client.post(url, headers=headers, json=body)
+            latency_ms = int((time.perf_counter() - started) * 1000)
+            if WorkerRetryPolicy.is_transient_http_status(resp.status_code) and attempt < 2:
+                await asyncio.sleep(1.0)
+                continue
+            break
+        assert resp is not None
+        if not (200 <= resp.status_code < 300):
+            raise RuntimeError(
+                f"Provider HTTP {resp.status_code}: {WorkerRetryPolicy.extract_readable_error(resp.text)}"
+            )
+        payload = resp.json()
         text = next(b["text"] for b in payload["content"] if b.get("type") == "text")
         return WorkerResponseParser.parse_step(text, latency_ms)
 
@@ -290,11 +386,22 @@ class OpenAICompatibleWorkerProvider:
             "response_format": {"type": "json_object"},
             "messages": [{"role": "user", "content": content}],
         }
-        started = time.perf_counter()
-        async with httpx.AsyncClient(timeout=45.0) as client:
-            resp = await client.post(url, headers=headers, json=body)
-            resp.raise_for_status()
-            payload = resp.json()
-        latency_ms = int((time.perf_counter() - started) * 1000)
+        resp: httpx.Response | None = None
+        latency_ms = 0
+        for attempt in range(1, 3):
+            started = time.perf_counter()
+            async with httpx.AsyncClient(timeout=30.0) as client:
+                resp = await client.post(url, headers=headers, json=body)
+            latency_ms = int((time.perf_counter() - started) * 1000)
+            if WorkerRetryPolicy.is_transient_http_status(resp.status_code) and attempt < 2:
+                await asyncio.sleep(1.0)
+                continue
+            break
+        assert resp is not None
+        if not (200 <= resp.status_code < 300):
+            raise RuntimeError(
+                f"Provider HTTP {resp.status_code}: {WorkerRetryPolicy.extract_readable_error(resp.text)}"
+            )
+        payload = resp.json()
         text = payload["choices"][0]["message"]["content"]
         return WorkerResponseParser.parse_step(text, latency_ms)

@@ -263,17 +263,7 @@ struct SkyEvalCLI {
                 if args.contains("--test-turn") {
                     print("Sending real PCM16 audio chunk + text turn to '\(savedCfg.liveProvider.model)'...")
                     let silencePCM = Data(repeating: 0, count: 3200)
-                    let audioPayload: [String: Any] = [
-                        "realtimeInput": [
-                            "mediaChunks": [
-                                [
-                                    "mimeType": "audio/pcm;rate=16000",
-                                    "data": silencePCM.base64EncodedString(),
-                                ],
-                            ],
-                        ],
-                    ]
-                    let audioText = String(data: try JSONSerialization.data(withJSONObject: audioPayload), encoding: .utf8)!
+                    let audioText = try GeminiLiveClient.buildAudioInputPayloadJSON(silencePCM)
                     try await wsTask.send(.string(audioText))
 
                     let turnPayload: [String: Any] = [
