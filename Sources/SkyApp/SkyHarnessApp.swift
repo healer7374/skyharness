@@ -239,7 +239,7 @@ private struct ModelsConfigTab: View {
                 .onChange(of: controller.config.workerProvider.kind) { _, newKind in
                     switch newKind {
                     case .gemini:
-                        controller.config.workerProvider.model = "gemini-2.5-pro"
+                        controller.config.workerProvider.model = "gemini-4-hydrogen"
                     case .anthropic:
                         controller.config.workerProvider.model = "claude-sonnet-4-20250514"
                     case .openAICompatible:

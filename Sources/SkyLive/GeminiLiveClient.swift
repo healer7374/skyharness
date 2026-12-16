@@ -70,7 +70,7 @@ public actor GeminiLiveClient: RealtimeSessionProvider {
         endpoint: ProviderEndpointConfig = ProviderEndpointConfig(
             kind: .gemini,
             baseURL: nil,
-            model: "gemini-2.5-flash-native-audio-preview"
+            model: "gemini-4-live"
         ),
         credentialStore: CredentialStore = KeychainCredentialStore(),
         backoffPolicy: ReconnectBackoffPolicy = ReconnectBackoffPolicy()

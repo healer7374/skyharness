@@ -67,14 +67,14 @@ class SkyConfig:
     live_provider: ProviderEndpointConfig = field(
         default_factory=lambda: ProviderEndpointConfig(
             kind=ProviderKind.GEMINI,
-            model="gemini-2.5-flash-native-audio-preview",
+            model="gemini-4-live",
             base_url=None,
         )
     )
     worker_provider: ProviderEndpointConfig = field(
         default_factory=lambda: ProviderEndpointConfig(
             kind=ProviderKind.GEMINI,
-            model="gemini-2.5-pro",
+            model="gemini-4-hydrogen",
             base_url=None,
         )
     )

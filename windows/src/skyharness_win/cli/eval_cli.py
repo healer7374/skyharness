@@ -30,7 +30,7 @@ class _OfflineMockProvider:
 
 def _default_model(provider: str) -> str:
     return {
-        "gemini": "gemini-2.5-pro",
+        "gemini": "gemini-4-hydrogen",
         "anthropic": "claude-sonnet-4-20250514",
         "claude": "claude-sonnet-4-20250514",
         "openai": "gpt-4.1",

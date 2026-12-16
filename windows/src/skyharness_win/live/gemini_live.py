@@ -54,7 +54,7 @@ class GeminiLiveClient:
     ) -> None:
         self.endpoint = endpoint or ProviderEndpointConfig(
             kind=ProviderKind.GEMINI,
-            model="gemini-2.5-flash-native-audio-preview",
+            model="gemini-4-live",
             base_url=None,
         )
         self._creds = credential_store or KeyringCredentialStore()

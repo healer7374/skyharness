@@ -247,7 +247,7 @@ def main() -> None:
         kind: ProviderKind = worker_provider_combo.itemData(idx)
         orch.config.worker_provider.kind = kind
         defaults = {
-            ProviderKind.GEMINI: "gemini-2.5-pro",
+            ProviderKind.GEMINI: "gemini-4-hydrogen",
             ProviderKind.ANTHROPIC: "claude-sonnet-4-20250514",
             ProviderKind.OPENAI_COMPATIBLE: "gpt-4.1",
         }

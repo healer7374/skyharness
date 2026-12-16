@@ -146,7 +146,7 @@ struct SkyEvalCLI {
 
     private static func defaultModel(for providerName: String) -> String {
         switch providerName.lowercased() {
-        case "gemini": return "gemini-2.5-pro"
+        case "gemini": return "gemini-4-hydrogen"
         case "anthropic", "claude": return "claude-sonnet-4-20250514"
         case "openai", "openai-compatible": return "gpt-4.1"
         default: return "offline-mock-v1"

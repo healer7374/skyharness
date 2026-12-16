@@ -80,12 +80,12 @@ public struct SkyConfiguration: Codable, Sendable, Equatable {
         liveProvider: ProviderEndpointConfig = ProviderEndpointConfig(
             kind: .gemini,
             baseURL: nil,
-            model: "gemini-2.5-flash-native-audio-preview"
+            model: "gemini-4-live"
         ),
         workerProvider: ProviderEndpointConfig = ProviderEndpointConfig(
             kind: .gemini,
             baseURL: nil,
-            model: "gemini-2.5-pro"
+            model: "gemini-4-hydrogen"
         ),
         privacy: PrivacyConfig = PrivacyConfig(),
         traceEnabled: Bool = true,
