@@ -91,6 +91,8 @@ class VoiceAudioPipeline:
         self._play_chunks: collections.deque[bytearray] = collections.deque()
         self._echo_gate = AdaptiveEchoGate(mode=monitoring_mode)
         self._on_playback_idle: Callable[[], None] | None = None
+        self._on_audio_level: Callable[[float], None] | None = None
+        self._last_level_emit_ts: float = 0.0
 
     def set_monitoring_mode(self, mode: AudioMonitoringMode) -> None:
         with self._lock:
@@ -99,6 +101,10 @@ class VoiceAudioPipeline:
     def set_on_playback_idle(self, callback: Callable[[], None] | None) -> None:
         with self._lock:
             self._on_playback_idle = callback
+
+    def set_on_audio_level(self, callback: Callable[[float], None] | None) -> None:
+        with self._lock:
+            self._on_audio_level = callback
 
     def set_input_muted(self, muted: bool) -> None:
         with self._lock:
@@ -128,6 +134,9 @@ class VoiceAudioPipeline:
                 is_playing = bool(self._play_chunks)
                 allowed = self._echo_gate.should_transmit_input(raw, timestamp=now, is_output_playing=is_playing)
             if allowed:
+                rms = compute_pcm16_rms(raw)
+                boosted = min(1.0, (rms * 4.5) ** 0.75)
+                self._emit_level_if_due(boosted, now)
                 on_input_pcm16(raw)
 
         def output_callback(outdata: bytearray, frames: int, _time_info: object, _status: object) -> None:
@@ -148,7 +157,9 @@ class VoiceAudioPipeline:
 
                 if written > 0:
                     self._was_playing = True
-                    self._echo_gate.observe_output_chunk(bytes(outdata[:written]), timestamp=now)
+                    chunk = bytes(outdata[:written])
+                    self._echo_gate.observe_output_chunk(chunk, timestamp=now)
+                    self._emit_level_if_due(min(1.0, compute_pcm16_rms(chunk) * 3.2), now)
                 elif self._was_playing:
                     self._was_playing = False
                     idle_cb = self._on_playback_idle
@@ -190,6 +201,15 @@ class VoiceAudioPipeline:
         with self._lock:
             self._play_chunks.clear()
             self._was_playing = False
+
+    def _emit_level_if_due(self, level: float, now: float) -> None:
+        cb: Callable[[float], None] | None = None
+        with self._lock:
+            if (now - self._last_level_emit_ts) >= 0.042:
+                self._last_level_emit_ts = now
+                cb = self._on_audio_level
+        if cb is not None:
+            cb(level)
 
     def stop(self) -> None:
         with self._lock:

@@ -40,6 +40,13 @@ class KeyModifier(str, Enum):
     OPTION = "option"
 
 
+class VoiceVisualPhase(str, Enum):
+    STANDBY = "standby"
+    LISTENING = "listening"
+    THINKING = "thinking"
+    EXECUTING = "executing"
+
+
 class LiveSessionState(str, Enum):
     IDLE = "idle"
     CONNECTING = "connecting"
@@ -51,6 +58,16 @@ class LiveSessionState(str, Enum):
     AWAITING_CONFIRMATION = "awaitingConfirmation"
     PAUSED_BY_TAKEOVER = "pausedByTakeover"
     EMERGENCY_STOPPED = "emergencyStopped"
+
+    @property
+    def visual_phase(self) -> VoiceVisualPhase:
+        if self in (LiveSessionState.IDLE, LiveSessionState.PAUSED_BY_TAKEOVER, LiveSessionState.EMERGENCY_STOPPED):
+            return VoiceVisualPhase.STANDBY
+        if self == LiveSessionState.LISTENING:
+            return VoiceVisualPhase.LISTENING
+        if self in (LiveSessionState.CONNECTING, LiveSessionState.RECONNECTING, LiveSessionState.SPEAKING):
+            return VoiceVisualPhase.THINKING
+        return VoiceVisualPhase.EXECUTING
 
 
 class TaskRunState(str, Enum):
@@ -74,6 +91,7 @@ class AnnotationItem:
     rect: NormalizedRect
     style: AnnotationStyle = AnnotationStyle.HIGHLIGHT
     label: str | None = None
+    badge_number: int | None = None
     color_hex: str = "#38BDF8"
     ttl_seconds: float | None = 4.0
     from_point: NormalizedPoint | None = None

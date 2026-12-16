@@ -7,16 +7,23 @@ import SwiftUI
 public final class AnnotationOverlayStore: ObservableObject {
     @Published public private(set) var items: [AnnotationItem] = []
     private var expiryTasks: [String: Task<Void, Never>] = [:]
+    private var nextSequenceNumber: Int = 1
 
     public init() {}
 
     public func add(_ item: AnnotationItem) {
         expiryTasks[item.id]?.cancel()
         items.removeAll { $0.id == item.id }
-        items.append(item)
 
-        if let ttl = item.ttlSeconds, ttl > 0 {
-            let itemID = item.id
+        var numbered = item
+        if numbered.badgeNumber == nil, numbered.style != .ripple {
+            numbered.badgeNumber = nextSequenceNumber
+            nextSequenceNumber += 1
+        }
+        items.append(numbered)
+
+        if let ttl = numbered.ttlSeconds, ttl > 0 {
+            let itemID = numbered.id
             expiryTasks[itemID] = Task { [weak self] in
                 try? await Task.sleep(nanoseconds: UInt64(ttl * 1_000_000_000))
                 guard !Task.isCancelled else { return }
@@ -29,6 +36,9 @@ public final class AnnotationOverlayStore: ObservableObject {
         expiryTasks[id]?.cancel()
         expiryTasks.removeValue(forKey: id)
         items.removeAll { $0.id == id }
+        if items.isEmpty {
+            nextSequenceNumber = 1
+        }
     }
 
     public func clearAll() {
@@ -37,11 +47,14 @@ public final class AnnotationOverlayStore: ObservableObject {
         }
         expiryTasks.removeAll()
         items.removeAll()
+        nextSequenceNumber = 1
     }
 }
 
 /// Manages a click-through transparent full-screen `NSPanel` excluded from screen capture
-/// (`sharingType = .none`) to draw highlights, arrows, labels, and click ripples.
+/// (`sharingType = .none`) rendering high-contrast Aurora focus boxes, floating monospace
+/// numeric badges (`01`, `02`), smooth guide arrows, and click ripples readable on both light
+/// and dark wallpapers.
 @MainActor
 public final class AnnotationOverlayController {
     public let store = AnnotationOverlayStore()
@@ -54,8 +67,6 @@ public final class AnnotationOverlayController {
         attach(toAppKitFrame: targetScreen.frame)
     }
 
-    /// Dynamically positions the single click-through transparent overlay to align 1:1 with the
-    /// currently captured display or window (`DisplayGeometry` in Quartz global top-left space).
     public func attach(to geometry: DisplayGeometry) {
         let primaryHeight = Double(CGDisplayBounds(CGMainDisplayID()).height)
         let appKitFrame = CoordinateMapper.globalQuartzRectToAppKitRect(
@@ -135,92 +146,167 @@ private struct AnnotationCanvasView: View {
 private struct AnnotationItemView: View {
     let item: AnnotationItem
     let canvasSize: CGSize
-    @State private var pulse = false
+    @State private var appeared = false
+    @State private var softPulse = false
+
+    private let theme = SkyThemeTokens.auroraGlass
 
     private var accentColor: Color {
-        Color(hex: item.colorHex) ?? Color(red: 0.22, green: 0.74, blue: 0.97)
+        Color(hex: item.colorHex) ?? theme.auroraIce
+    }
+
+    private var badgeText: String? {
+        item.badgeNumber.map { String(format: "%02d", $0) }
     }
 
     var body: some View {
         let localRect = CoordinateMapper.normalizedRectToLocalViewRect(item.rect, viewSize: canvasSize)
+        let boxW = max(localRect.width, 30)
+        let boxH = max(localRect.height, 30)
 
         ZStack(alignment: .topLeading) {
             switch item.style {
             case .highlight:
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(accentColor.opacity(pulse ? 0.16 : 0.08))
+                // Dual-contrast soft-glow focus frame: outer dark halo ensures legibility on white
+                // wallpapers; inner Aurora gradient stroke + soft outer bloom pops on dark screens.
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(accentColor.opacity(softPulse ? 0.13 : 0.06))
                     .overlay(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .stroke(accentColor, lineWidth: 3)
-                            .shadow(color: accentColor.opacity(0.65), radius: 8)
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .stroke(Color.black.opacity(0.68), lineWidth: 5.0)
                     )
-                    .frame(width: max(localRect.width, 24), height: max(localRect.height, 24))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .stroke(
+                                LinearGradient(
+                                    colors: [accentColor, theme.auroraViolet, accentColor],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                ),
+                                lineWidth: 2.2
+                            )
+                            .shadow(color: accentColor.opacity(softPulse ? 0.8 : 0.45), radius: softPulse ? 14 : 8)
+                    )
+                    .frame(width: boxW, height: boxH)
                     .position(x: localRect.midX, y: localRect.midY)
 
-                if let label = item.label, !label.isEmpty {
-                    calloutBadge(text: label, color: accentColor)
-                        .position(
-                            x: clamp(localRect.midX, min: 90, max: max(90, canvasSize.width - 90)),
-                            y: max(26, localRect.minY - 22)
-                        )
-                }
+                // Floating rounded monospace numeric badge + callout pill anchored cleanly above top-left
+                floatingTag(number: badgeText, text: item.label, accent: accentColor)
+                    .position(
+                        x: clamp(localRect.minX + 68, min: 76, max: max(76, canvasSize.width - 96)),
+                        y: max(26, localRect.minY - 22)
+                    )
 
             case .arrow(let origin):
                 let fromPoint = CoordinateMapper.normalizedPointToLocalViewPoint(origin, viewSize: canvasSize)
                 let toPoint = CGPoint(x: localRect.midX, y: localRect.midY)
 
+                // Dark contrast backing + glowing Aurora foreground arrow
                 ArrowShape(from: fromPoint, to: toPoint)
-                    .stroke(accentColor, style: StrokeStyle(lineWidth: 3.5, lineCap: .round, lineJoin: .round))
-                    .shadow(color: accentColor.opacity(0.7), radius: 6)
+                    .stroke(Color.black.opacity(0.62), style: StrokeStyle(lineWidth: 6.0, lineCap: .round, lineJoin: .round))
+                ArrowShape(from: fromPoint, to: toPoint)
+                    .stroke(
+                        LinearGradient(colors: [theme.auroraViolet, accentColor], startPoint: .leading, endPoint: .trailing),
+                        style: StrokeStyle(lineWidth: 2.8, lineCap: .round, lineJoin: .round)
+                    )
+                    .shadow(color: accentColor.opacity(0.75), radius: 8)
 
-                Circle()
-                    .stroke(accentColor, lineWidth: 3)
-                    .frame(width: pulse ? 34 : 24, height: pulse ? 34 : 24)
-                    .position(toPoint)
+                // Dual-contrast target reticle
+                ZStack {
+                    Circle()
+                        .stroke(Color.black.opacity(0.65), lineWidth: 5.0)
+                        .frame(width: softPulse ? 34 : 26, height: softPulse ? 34 : 26)
+                    Circle()
+                        .stroke(accentColor, lineWidth: 2.4)
+                        .frame(width: softPulse ? 34 : 26, height: softPulse ? 34 : 26)
+                        .shadow(color: accentColor.opacity(0.8), radius: 8)
+                    Circle()
+                        .fill(accentColor)
+                        .frame(width: 6, height: 6)
+                }
+                .position(toPoint)
 
-                if let label = item.label, !label.isEmpty {
-                    calloutBadge(text: label, color: accentColor)
+                if badgeText != nil || (item.label?.isEmpty == false) {
+                    floatingTag(number: badgeText, text: item.label, accent: accentColor)
                         .position(
-                            x: clamp(fromPoint.x, min: 90, max: max(90, canvasSize.width - 90)),
-                            y: max(26, fromPoint.y - 20)
+                            x: clamp(fromPoint.x, min: 84, max: max(84, canvasSize.width - 84)),
+                            y: max(26, fromPoint.y - 22)
                         )
                 }
 
             case .label:
-                calloutBadge(text: item.label ?? "Guide", color: accentColor)
+                floatingTag(number: badgeText, text: item.label ?? "Guide", accent: accentColor)
                     .position(x: localRect.midX, y: localRect.midY)
 
             case .ripple:
                 ZStack {
                     Circle()
-                        .stroke(accentColor.opacity(pulse ? 0.15 : 0.9), lineWidth: 3)
-                        .frame(width: pulse ? 64 : 18, height: pulse ? 64 : 18)
+                        .stroke(Color.black.opacity(0.45), lineWidth: 4.5)
+                        .frame(width: softPulse ? 56 : 18, height: softPulse ? 56 : 18)
                     Circle()
-                        .fill(accentColor)
-                        .frame(width: 10, height: 10)
+                        .stroke(accentColor.opacity(softPulse ? 0.20 : 0.95), lineWidth: 2.6)
+                        .frame(width: softPulse ? 56 : 18, height: softPulse ? 56 : 18)
+                        .shadow(color: accentColor.opacity(0.75), radius: 8)
+                    Circle()
+                        .fill(Color.white)
+                        .frame(width: 7, height: 7)
+                        .overlay(Circle().stroke(accentColor, lineWidth: 2))
                 }
                 .position(x: localRect.midX, y: localRect.midY)
             }
         }
+        .opacity(appeared ? 1 : 0)
+        .scaleEffect(appeared ? 1 : 0.96)
         .onAppear {
-            withAnimation(.easeInOut(duration: 0.75).repeatForever(autoreverses: true)) {
-                pulse = true
+            withAnimation(.easeOut(duration: theme.motionStandard)) {
+                appeared = true
+            }
+            withAnimation(.easeInOut(duration: 1.05).repeatForever(autoreverses: true)) {
+                softPulse = true
             }
         }
     }
 
-    private func calloutBadge(text: String, color: Color) -> some View {
-        Text(text)
-            .font(.system(size: 13, weight: .semibold, design: .rounded))
-            .foregroundStyle(.white)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .background(
-                Capsule(style: .continuous)
-                    .fill(Color.black.opacity(0.82))
-                    .overlay(Capsule().stroke(color, lineWidth: 1.5))
-            )
-            .shadow(color: .black.opacity(0.35), radius: 6, y: 2)
+    /// High-contrast floating rounded monospace numeric badge + label pill readable on any wallpaper.
+    private func floatingTag(number: String?, text: String?, accent: Color) -> some View {
+        HStack(spacing: 6) {
+            if let number {
+                Text(number)
+                    .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                    .foregroundStyle(Color(red: 0.04, green: 0.06, blue: 0.10))
+                    .padding(.horizontal, 6.5)
+                    .padding(.vertical, 2.5)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(accent)
+                    )
+            }
+            if let text, !text.isEmpty {
+                Text(text)
+                    .font(.system(size: 12.5, weight: .semibold, design: .rounded))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(Color(red: 0.05, green: 0.07, blue: 0.12).opacity(0.92))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .stroke(
+                            LinearGradient(
+                                colors: [accent.opacity(0.9), Color.white.opacity(0.22)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            ),
+                            lineWidth: 1.2
+                        )
+                )
+        )
+        .shadow(color: .black.opacity(0.55), radius: 10, y: 3)
+        .shadow(color: accent.opacity(0.32), radius: 8)
     }
 
     private func clamp(_ value: CGFloat, min low: CGFloat, max high: CGFloat) -> CGFloat {

@@ -45,6 +45,8 @@ class UIEventCallbacks:
     on_uia_summary: Callable[[str], None]
     on_traces_changed: Callable[[], None]
     on_overlay_geometry: Callable[[DisplayGeometry], None] | None = None
+    on_audio_level: Callable[[float], None] | None = None
+    on_error_banner: Callable[[str | None], None] | None = None
 
 
 class SkyWindowsOrchestrator:
@@ -64,6 +66,9 @@ class SkyWindowsOrchestrator:
         self.audio = VoiceAudioPipeline(monitoring_mode=self.config.audio_monitoring_mode)
         self.audio.set_on_playback_idle(
             lambda: self.loop.call_soon_threadsafe(self._on_audio_playback_idle)
+        )
+        self.audio.set_on_audio_level(
+            lambda lvl: self.callbacks.on_audio_level and self.callbacks.on_audio_level(lvl)
         )
         self.worker_runner = WorkerTaskRunner(safety_policy=self.safety)
 
@@ -175,6 +180,8 @@ class SkyWindowsOrchestrator:
                 return
             except Exception as exc:
                 self.callbacks.on_log(f"Live session error: {exc}")
+                if self.callbacks.on_error_banner:
+                    self.callbacks.on_error_banner(str(exc))
                 if self.trace_recorder:
                     self.trace_recorder.record("error", str(exc))
                 self._update_hud(LiveSessionState.IDLE, f"Error: {exc}")

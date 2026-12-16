@@ -546,5 +546,13 @@ struct SkyHarnessTests {
         #expect(decoded.dryRun == true)
         #expect(decoded.appLanguage == .system)
         #expect(decoded.voiceLanguagePreference == .followUI)
+
+        // Verify 4-phase Aurora visual state mapping
+        #expect(LiveSessionState.idle.visualPhase == .standby)
+        #expect(LiveSessionState.listening.visualPhase == .listening)
+        #expect(LiveSessionState.connecting.visualPhase == .thinking)
+        #expect(LiveSessionState.speaking.visualPhase == .thinking)
+        #expect(LiveSessionState.executingFastAction.visualPhase == .executing)
+        #expect(LiveSessionState.runningWorkerTask.visualPhase == .executing)
     }
 }

@@ -28,6 +28,8 @@ public final class VoiceAudioPipeline: @unchecked Sendable {
     private var pendingPlaybackBuffers = 0
     private var playbackGeneration = 0
     private var onPlaybackIdle: (@Sendable () -> Void)?
+    private var onAudioLevel: (@Sendable (Float) -> Void)?
+    private var lastLevelEmitTime: TimeInterval = 0
 
     public init() {
         self.playbackFormat = AVAudioFormat(
@@ -41,6 +43,14 @@ public final class VoiceAudioPipeline: @unchecked Sendable {
     public func setOnPlaybackIdle(_ callback: (@Sendable () -> Void)?) {
         lock.lock()
         onPlaybackIdle = callback
+        lock.unlock()
+    }
+
+    /// Receives normalized `[0.0, 1.0]` live microphone / speaker audio amplitude (~24Hz throttled)
+    /// to drive the Aurora breathing waveform; emits zero callbacks while stopped.
+    public func setOnAudioLevel(_ callback: (@Sendable (Float) -> Void)?) {
+        lock.lock()
+        onAudioLevel = callback
         lock.unlock()
     }
 
@@ -119,8 +129,10 @@ public final class VoiceAudioPipeline: @unchecked Sendable {
             }
 
             if error == nil, let channelData = outBuffer.int16ChannelData {
-                let byteCount = Int(outBuffer.frameLength) * MemoryLayout<Int16>.size
+                let sampleCount = Int(outBuffer.frameLength)
+                let byteCount = sampleCount * MemoryLayout<Int16>.size
                 let data = Data(bytes: channelData[0], count: byteCount)
+                self.emitAudioLevelIfDue(samples: channelData[0], count: sampleCount)
                 onInputPCM16(data)
             }
         }
@@ -157,9 +169,14 @@ public final class VoiceAudioPipeline: @unchecked Sendable {
         pcm16Data.withUnsafeBytes { rawBuffer in
             let int16Ptr = rawBuffer.bindMemory(to: Int16.self)
             let scale: Float = 1.0 / 32768.0
+            var sumSq: Float = 0
             for i in 0..<sampleCount {
-                floatChannel[i] = Float(Int16(littleEndian: int16Ptr[i])) * scale
+                let v = Float(Int16(littleEndian: int16Ptr[i])) * scale
+                floatChannel[i] = v
+                sumSq += v * v
             }
+            let rms = sqrt(sumSq / Float(max(sampleCount, 1)))
+            self.emitNormalizedLevelIfDue(min(1.0, rms * 3.2))
         }
 
         lock.lock()
@@ -205,5 +222,31 @@ public final class VoiceAudioPipeline: @unchecked Sendable {
         pendingPlaybackBuffers = 0
         playerNode.stop()
         playerNode.play()
+    }
+
+    private func emitAudioLevelIfDue(samples: UnsafePointer<Int16>, count: Int) {
+        guard count > 0 else { return }
+        var sumSq: Float = 0
+        let scale: Float = 1.0 / 32768.0
+        for i in 0..<count {
+            let v = Float(samples[i]) * scale
+            sumSq += v * v
+        }
+        let rms = sqrt(sumSq / Float(count))
+        // Perceptually boosted amplitude curve so conversational speech drives clear bar heights.
+        let boosted = min(1.0, pow(rms * 4.5, 0.75))
+        emitNormalizedLevelIfDue(boosted)
+    }
+
+    private func emitNormalizedLevelIfDue(_ level: Float) {
+        let now = ProcessInfo.processInfo.systemUptime
+        var cb: (@Sendable (Float) -> Void)?
+        lock.lock()
+        if (now - lastLevelEmitTime) >= 0.042 {
+            lastLevelEmitTime = now
+            cb = onAudioLevel
+        }
+        lock.unlock()
+        cb?(level)
     }
 }

@@ -53,6 +53,7 @@ public struct AnnotationItem: Codable, Sendable, Equatable, Identifiable {
     public var rect: NormalizedRect
     public var style: AnnotationStyle
     public var label: String?
+    public var badgeNumber: Int?
     public var colorHex: String
     public var ttlSeconds: TimeInterval?
 
@@ -61,6 +62,7 @@ public struct AnnotationItem: Codable, Sendable, Equatable, Identifiable {
         rect: NormalizedRect,
         style: AnnotationStyle = .highlight,
         label: String? = nil,
+        badgeNumber: Int? = nil,
         colorHex: String = "#38BDF8",
         ttlSeconds: TimeInterval? = 4.0
     ) {
@@ -68,6 +70,7 @@ public struct AnnotationItem: Codable, Sendable, Equatable, Identifiable {
         self.rect = rect
         self.style = style
         self.label = label
+        self.badgeNumber = badgeNumber
         self.colorHex = colorHex
         self.ttlSeconds = ttlSeconds
     }
@@ -266,6 +269,29 @@ public enum LiveSessionState: String, Codable, Sendable {
     case awaitingConfirmation
     case pausedByTakeover
     case emergencyStopped
+}
+
+public enum VoiceVisualPhase: String, Codable, Sendable, Equatable {
+    case standby
+    case listening
+    case thinking
+    case executing
+}
+
+public extension LiveSessionState {
+    /// Maps granular session states into the 4 crisp user-facing visual phases.
+    var visualPhase: VoiceVisualPhase {
+        switch self {
+        case .idle, .pausedByTakeover, .emergencyStopped:
+            return .standby
+        case .listening:
+            return .listening
+        case .connecting, .reconnecting, .speaking:
+            return .thinking
+        case .executingFastAction, .runningWorkerTask, .awaitingConfirmation:
+            return .executing
+        }
+    }
 }
 
 public enum TaskRunState: String, Codable, Sendable {

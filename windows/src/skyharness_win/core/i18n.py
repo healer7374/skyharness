@@ -120,6 +120,19 @@ class L10n:
         "hud_mic": "Mic",
         "hud_end": "End",
         "hud_stop": "Stop",
+        "phase_standby": "Standby",
+        "phase_listening": "Listening",
+        "phase_thinking": "Thinking",
+        "phase_executing": "Executing",
+        "nav_command": "Command",
+        "nav_settings": "Settings",
+        "nav_traces": "Traces",
+        "timeline_header": "Live Intent & Execution Timeline",
+        "timeline_clear": "Clear",
+        "timeline_empty_title": "Ready for voice or command",
+        "timeline_empty_subtitle": "Press Ctrl+Space to speak naturally, or try a quick self-test below.",
+        "confirm_banner_title": "High-Risk Action Confirmation",
+        "error_dismiss": "Dismiss",
     }
 
     ZH_HANS: dict[str, str] = {
@@ -186,7 +199,20 @@ class L10n:
         "hud_cancel": "取消",
         "hud_mic": "语音",
         "hud_end": "结束",
-        "hud_stop": "急停",
+        "hud_stop": "停止",
+        "phase_standby": "待命",
+        "phase_listening": "聆听中",
+        "phase_thinking": "思考中",
+        "phase_executing": "执行中",
+        "nav_command": "指挥台",
+        "nav_settings": "模型与设置",
+        "nav_traces": "轨迹回看",
+        "timeline_header": "实时意图与执行时间轴",
+        "timeline_clear": "清空",
+        "timeline_empty_title": "随时待命，等你开口或下达指令",
+        "timeline_empty_subtitle": "按 Ctrl+Space 开启语音同屏，或在下方输入多步指令、一键体验极光屏幕标注。",
+        "confirm_banner_title": "高危操作安全确认",
+        "error_dismiss": "忽略",
     }
 
     @classmethod

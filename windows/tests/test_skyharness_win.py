@@ -392,4 +392,16 @@ def test_windows_i18n_and_backward_compatible_config(tmp_path: Path) -> None:
     assert loaded.app_language == AppLanguage.SYSTEM
     assert loaded.voice_language_preference == VoiceLanguagePreference.FOLLOW_UI
 
+    # Verify Windows 4-phase mapping & Aurora Glass theme QSS generation
+    from skyharness_win.core.models import LiveSessionState, VoiceVisualPhase
+    from skyharness_win.overlay.theme import AURORA_GLASS, build_aurora_qss
+
+    assert LiveSessionState.IDLE.visual_phase == VoiceVisualPhase.STANDBY
+    assert LiveSessionState.LISTENING.visual_phase == VoiceVisualPhase.LISTENING
+    assert LiveSessionState.SPEAKING.visual_phase == VoiceVisualPhase.THINKING
+    assert LiveSessionState.RUNNING_WORKER_TASK.visual_phase == VoiceVisualPhase.EXECUTING
+    qss = build_aurora_qss(AURORA_GLASS)
+    assert "#0B0F1A" in qss and "#38BDF8" in qss
+
+
 

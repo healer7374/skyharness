@@ -9,6 +9,40 @@ import SkyTrace
 import SkyVision
 import SkyWorker
 
+public enum TimelineEntryKind: String, Sendable {
+    case voice
+    case action
+    case annotation
+    case safety
+    case error
+    case system
+}
+
+public struct TimelineEntry: Identifiable, Sendable, Equatable {
+    public let id: String
+    public let timeLabel: String
+    public let kind: TimelineEntryKind
+    public let title: String
+    public let detail: String?
+    public let latencyMs: Int?
+
+    public init(
+        id: String = UUID().uuidString,
+        timeLabel: String,
+        kind: TimelineEntryKind,
+        title: String,
+        detail: String? = nil,
+        latencyMs: Int? = nil
+    ) {
+        self.id = id
+        self.timeLabel = timeLabel
+        self.kind = kind
+        self.title = title
+        self.detail = detail
+        self.latencyMs = latencyMs
+    }
+}
+
 @MainActor
 public final class SkyAppController: ObservableObject {
     @Published public var config = SkyConfiguration()
@@ -20,6 +54,12 @@ public final class SkyAppController: ObservableObject {
     @Published public var emergencyStopped = false
     @Published public var humanTakeoverActive = false
     @Published public var hudVisible = false
+    @Published public var currentSessionState: LiveSessionState = .idle
+    @Published public var currentSubtitle: String = ""
+    @Published public var currentAudioLevel: Double = 0.0
+    @Published public var activeConfirmation: PendingConfirmationPrompt?
+    @Published public var activeErrorBanner: String?
+    @Published public var timeline: [TimelineEntry] = []
     @Published public var statusLog: [String] = []
     @Published public var lastCaptureSummary: String = ""
     @Published public var lastAXSummary: String = ""
@@ -27,6 +67,18 @@ public final class SkyAppController: ObservableObject {
     @Published public var traceSessions: [TraceSessionSummary] = []
     @Published public var selectedTraceEvents: [TraceEvent] = []
     @Published public var selectedTraceDirectory: URL?
+
+    public var allPermissionsGranted: Bool {
+        screenRecordingGranted && accessibilityGranted && microphoneGranted
+    }
+
+    public func clearTimeline() {
+        timeline.removeAll()
+    }
+
+    public func dismissErrorBanner() {
+        activeErrorBanner = nil
+    }
 
     public var resolvedLanguage: ResolvedLanguage {
         config.appLanguage.resolved()
@@ -158,6 +210,32 @@ public final class SkyAppController: ObservableObject {
         vm.subtitle = t(.hudReady)
         vm.operatingMode = config.operatingMode
         vm.dryRun = config.dryRun
+        currentSubtitle = vm.subtitle
+
+        vm.$sessionState
+            .sink { [weak self] state in
+                self?.currentSessionState = state
+                if state.visualPhase == .standby {
+                    self?.currentAudioLevel = 0.0
+                    self?.hudController.viewModel.audioLevel = 0.0
+                }
+            }
+            .store(in: &cancellables)
+        vm.$subtitle
+            .sink { [weak self] text in self?.currentSubtitle = text }
+            .store(in: &cancellables)
+        vm.$pendingConfirmation
+            .sink { [weak self] prompt in self?.activeConfirmation = prompt }
+            .store(in: &cancellables)
+
+        audioPipeline.setOnAudioLevel { [weak self] level in
+            Task { @MainActor [weak self] in
+                guard let self, self.isLiveSessionActive else { return }
+                let clamped = Double(min(max(level, 0), 1))
+                self.currentAudioLevel = clamped
+                self.hudController.viewModel.audioLevel = clamped
+            }
+        }
         vm.onToggleMode = { [weak self] in
             self?.toggleOperatingMode()
         }
@@ -265,6 +343,8 @@ public final class SkyAppController: ObservableObject {
                     await self.handleLiveEvent(event, client: client)
                 }
             } catch {
+                self.activeErrorBanner = error.localizedDescription
+                self.appendTimeline(.error, title: "Live Error", detail: error.localizedDescription)
                 self.appendLog("Live session error: \(error.localizedDescription)")
                 self.recordTrace(kind: .error, summary: error.localizedDescription)
                 self.hudController.viewModel.subtitle = "Error: \(error.localizedDescription)"
@@ -286,6 +366,8 @@ public final class SkyAppController: ObservableObject {
         }
 
         isLiveSessionActive = false
+        currentAudioLevel = 0.0
+        hudController.viewModel.audioLevel = 0.0
         if !emergencyStopped && !humanTakeoverActive {
             hudController.viewModel.sessionState = .idle
             hudController.viewModel.subtitle = t(.hudReady)
@@ -370,12 +452,14 @@ public final class SkyAppController: ObservableObject {
             hudController.viewModel.subtitle = "You: \(text)"
             await frameRefreshSignal.requestImmediateFrame()
             if isFinal {
+                appendTimeline(.voice, title: text, detail: resolvedLanguage == .zhHans ? "语音指令" : "Voice Input")
                 recordTrace(kind: .transcript, summary: "User: \(text)")
             }
 
         case .outputTranscript(let text, let isFinal):
             hudController.viewModel.subtitle = text
             if isFinal {
+                appendTimeline(.voice, title: text, detail: "SkyHarness")
                 recordTrace(kind: .transcript, summary: "AI: \(text)")
             }
 
@@ -846,10 +930,11 @@ public final class SkyAppController: ObservableObject {
                 rect: NormalizedRect(x: 480, y: 310, width: 40, height: 40),
                 style: .arrow(from: NormalizedPoint(x: 240, y: 180)),
                 label: t(.diagArrowLabel),
-                colorHex: "#34D399",
+                colorHex: "#22D3EE",
                 ttlSeconds: 4.5
             )
         )
+        appendTimeline(.annotation, title: t(.diagOverlay), detail: t(.diagOverlayLabel))
         appendLog("Rendered click-through overlay demo.")
         recordTrace(kind: .annotationShown, summary: "Rendered overlay demo")
         refreshTraceSessions()
@@ -867,6 +952,7 @@ public final class SkyAppController: ObservableObject {
                 let geom = frame.metadata.displayGeometry
                 latestGeometry = geom
                 lastCaptureSummary = "\(geom.pixelWidth)x\(geom.pixelHeight) • \(frame.metadata.byteCount / 1024) KB • \(latencyMs)ms • excluded \(frame.metadata.excludedBundleIDs.count) apps"
+                appendTimeline(.action, title: t(.diagCapture), detail: lastCaptureSummary, latencyMs: latencyMs)
                 appendLog("Screen captured: \(lastCaptureSummary)")
                 if let recorder = traceRecorder {
                     let fileName = try? await recorder.saveFrameSnapshot(frame.jpegData)
@@ -879,7 +965,9 @@ public final class SkyAppController: ObservableObject {
                 }
                 refreshTraceSessions()
             } catch {
+                activeErrorBanner = error.localizedDescription
                 lastCaptureSummary = "Error: \(error.localizedDescription)"
+                appendTimeline(.error, title: t(.diagCapture), detail: error.localizedDescription)
                 appendLog("Capture failed: \(error.localizedDescription)")
             }
         }
@@ -888,12 +976,17 @@ public final class SkyAppController: ObservableObject {
     public func runAXInspectionDemo() {
         let started = Date()
         guard let snapshot = axInspector.captureFrontmostWindow(displayGeometry: latestGeometry) else {
-            lastAXSummary = "Accessibility permission required or no frontmost window."
+            lastAXSummary = resolvedLanguage == .zhHans
+                ? "需要授予辅助功能权限或存在前台窗口。"
+                : "Accessibility permission required or no frontmost window."
+            activeErrorBanner = lastAXSummary
+            appendTimeline(.error, title: t(.diagAX), detail: lastAXSummary)
             appendLog(lastAXSummary)
             return
         }
         let latencyMs = Int(Date().timeIntervalSince(started) * 1000)
         lastAXSummary = "\(snapshot.appName) — \"\(snapshot.windowTitle ?? "Untitled")\" • \(snapshot.totalNodeCount) AX nodes • \(latencyMs)ms"
+        appendTimeline(.action, title: t(.diagAX), detail: lastAXSummary, latencyMs: latencyMs)
         appendLog("AX captured: \(lastAXSummary)")
         if let recorder = traceRecorder {
             Task {
@@ -911,11 +1004,21 @@ public final class SkyAppController: ObservableObject {
 
     public func runHighRiskGateDemo() {
         Task {
+            appendTimeline(.safety, title: t(.diagHighRisk), detail: "Click \"Send Email\"")
             let approved = await requestUserConfirmation(
                 summary: "Click \"Send Email\"",
-                reason: "Action appears to send a message or email.",
+                reason: resolvedLanguage == .zhHans
+                    ? "该操作将发送外部邮件或消息，需要你的明确确认。"
+                    : "Action appears to send a message or email.",
                 category: .messaging,
                 highlightPoint: NormalizedPoint(x: 780, y: 820)
+            )
+            appendTimeline(
+                .safety,
+                title: approved
+                    ? (resolvedLanguage == .zhHans ? "高危操作已放行" : "High-risk action approved")
+                    : (resolvedLanguage == .zhHans ? "高危操作已取消" : "High-risk action cancelled"),
+                detail: "Click \"Send Email\""
             )
             appendLog("High-risk demo gate returned: \(approved ? "APPROVED" : "DENIED")")
         }
@@ -963,6 +1066,27 @@ public final class SkyAppController: ObservableObject {
         guard let recorder = traceRecorder else { return }
         Task {
             _ = try? await recorder.record(kind: kind, summary: summary)
+        }
+    }
+
+    public func appendTimeline(
+        _ kind: TimelineEntryKind,
+        title: String,
+        detail: String? = nil,
+        latencyMs: Int? = nil
+    ) {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm:ss"
+        let entry = TimelineEntry(
+            timeLabel: formatter.string(from: Date()),
+            kind: kind,
+            title: title,
+            detail: detail,
+            latencyMs: latencyMs
+        )
+        timeline.insert(entry, at: 0)
+        if timeline.count > 60 {
+            timeline.removeLast(timeline.count - 60)
         }
     }
 

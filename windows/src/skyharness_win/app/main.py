@@ -18,6 +18,7 @@ from ..core.models import (
     VoiceTriggerMode,
 )
 from ..core.safety import HighRiskCategory
+from ..overlay.theme import AURORA_GLASS, build_aurora_qss
 from ..trace.recorder import TraceLoader, TraceRecorder
 from ..vision.capture import enable_per_monitor_dpi_awareness
 from .orchestrator import SkyWindowsOrchestrator, UIEventCallbacks
@@ -46,9 +47,12 @@ def main() -> None:
         uia_summary_signal = QtCore.Signal(str)
         traces_changed_signal = QtCore.Signal()
         overlay_geometry_signal = QtCore.Signal(object)
+        audio_level_signal = QtCore.Signal(float)
+        error_banner_signal = QtCore.Signal(object)
 
     app = QtWidgets.QApplication(sys.argv)
     app.setApplicationName("SkyHarness for Windows")
+    app.setStyleSheet(build_aurora_qss(AURORA_GLASS))
 
     loop = asyncio.new_event_loop()
     loop_thread = threading.Thread(target=loop.run_forever, daemon=True)
@@ -64,6 +68,8 @@ def main() -> None:
         on_uia_summary=bridge.uia_summary_signal.emit,
         on_traces_changed=bridge.traces_changed_signal.emit,
         on_overlay_geometry=bridge.overlay_geometry_signal.emit,
+        on_audio_level=bridge.audio_level_signal.emit,
+        on_error_banner=bridge.error_banner_signal.emit,
     )
     orch = SkyWindowsOrchestrator(loop=loop, callbacks=callbacks)
 
@@ -80,36 +86,185 @@ def main() -> None:
     bridge.clear_annotations_signal.connect(canvas.clear_all)
     bridge.hud_signal.connect(hud.update_state)
     bridge.overlay_geometry_signal.connect(canvas.attach_to_geometry)
+    bridge.audio_level_signal.connect(hud.set_audio_level)
 
     window = QtWidgets.QMainWindow()
-    window.resize(880, 640)
+    window.resize(900, 650)
 
-    tabs = QtWidgets.QTabWidget()
-    window.setCentralWidget(tabs)
+    root = QtWidgets.QWidget()
+    root.setObjectName("rootCanvas")
+    root_layout = QtWidgets.QVBoxLayout(root)
+    root_layout.setContentsMargins(16, 12, 16, 14)
+    root_layout.setSpacing(12)
+    window.setCentralWidget(root)
 
-    # --- Tab 1: Live & Control ---
-    tab1 = QtWidgets.QWidget()
-    t1_layout = QtWidgets.QVBoxLayout(tab1)
+    # --- Top Compact Brand, Segmented Navigation & Language Capsule ---
+    top_bar = QtWidgets.QHBoxLayout()
+    top_bar.setSpacing(10)
 
-    header_top = QtWidgets.QHBoxLayout()
-    title_lbl = QtWidgets.QLabel()
-    header_top.addWidget(title_lbl, 1)
+    brand_lbl = QtWidgets.QLabel("<b>SkyHarness</b>")
+    brand_lbl.setStyleSheet(f"font-size: 15px; color: {AURORA_GLASS.aurora_ice};")
+    phase_lbl = QtWidgets.QLabel()
+    phase_lbl.setObjectName("mutedLabel")
+    top_bar.addWidget(brand_lbl)
+    top_bar.addWidget(phase_lbl)
+    top_bar.addStretch(1)
+
+    nav_container = QtWidgets.QFrame()
+    nav_container.setObjectName("auroraCard")
+    nav_row = QtWidgets.QHBoxLayout(nav_container)
+    nav_row.setContentsMargins(4, 3, 4, 3)
+    nav_row.setSpacing(4)
+
+    nav_btns: list[QtWidgets.QPushButton] = []
+    for idx in range(3):
+        b = QtWidgets.QPushButton()
+        b.setObjectName("navPill")
+        b.setProperty("active", idx == 0)
+        nav_row.addWidget(b)
+        nav_btns.append(b)
+    top_bar.addWidget(nav_container)
+    top_bar.addStretch(1)
 
     header_lang_combo = QtWidgets.QComboBox()
     for lang in AppLanguage:
         header_lang_combo.addItem("", lang)
-    header_top.addWidget(header_lang_combo)
-
-    live_btn = QtWidgets.QPushButton()
-    live_btn.clicked.connect(lambda: asyncio.run_coroutine_threadsafe(orch.toggle_live_session(), loop))
-    header_top.addWidget(live_btn)
+    top_bar.addWidget(header_lang_combo)
 
     hud_btn = QtWidgets.QPushButton()
     hud_btn.clicked.connect(lambda: hud.hide() if hud.isVisible() else hud.show_top_center())
-    header_top.addWidget(hud_btn)
-    t1_layout.addLayout(header_top)
+    top_bar.addWidget(hud_btn)
 
-    header_controls = QtWidgets.QHBoxLayout()
+    live_btn = QtWidgets.QPushButton()
+    live_btn.setObjectName("auroraPrimary")
+    live_btn.clicked.connect(lambda: asyncio.run_coroutine_threadsafe(orch.toggle_live_session(), loop))
+    top_bar.addWidget(live_btn)
+    root_layout.addLayout(top_bar)
+
+    stack = QtWidgets.QStackedWidget()
+    root_layout.addWidget(stack, 1)
+
+    def _switch_page(index: int) -> None:
+        stack.setCurrentIndex(index)
+        for i, btn in enumerate(nav_btns):
+            btn.setProperty("active", i == index)
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+
+    for i, btn in enumerate(nav_btns):
+        btn.clicked.connect(lambda _=False, idx=i: _switch_page(idx))
+
+    # ================= Page 0: Command Console =================
+    page_cmd = QtWidgets.QWidget()
+    cmd_layout = QtWidgets.QVBoxLayout(page_cmd)
+    cmd_layout.setContentsMargins(0, 0, 0, 0)
+    cmd_layout.setSpacing(11)
+
+    # Inline Error Banner
+    error_banner = QtWidgets.QFrame()
+    error_banner.setObjectName("errorBanner")
+    err_row = QtWidgets.QHBoxLayout(error_banner)
+    err_row.setContentsMargins(12, 8, 12, 8)
+    err_lbl = QtWidgets.QLabel("")
+    err_dismiss_btn = QtWidgets.QPushButton()
+    err_dismiss_btn.clicked.connect(error_banner.hide)
+    err_row.addWidget(err_lbl, 1)
+    err_row.addWidget(err_dismiss_btn)
+    error_banner.hide()
+    cmd_layout.addWidget(error_banner)
+
+    # Inline High-Risk Confirmation Banner
+    confirm_banner = QtWidgets.QFrame()
+    confirm_banner.setObjectName("confirmBanner")
+    cf_row = QtWidgets.QHBoxLayout(confirm_banner)
+    cf_row.setContentsMargins(12, 9, 12, 9)
+    cf_lbl = QtWidgets.QLabel("")
+    cf_ok_btn = QtWidgets.QPushButton()
+    cf_ok_btn.setObjectName("auroraPrimary")
+    cf_ok_btn.clicked.connect(lambda: loop.call_soon_threadsafe(orch.resolve_confirmation, True))
+    cf_no_btn = QtWidgets.QPushButton()
+    cf_no_btn.clicked.connect(lambda: loop.call_soon_threadsafe(orch.resolve_confirmation, False))
+    cf_row.addWidget(cf_lbl, 1)
+    cf_row.addWidget(cf_ok_btn)
+    cf_row.addWidget(cf_no_btn)
+    confirm_banner.hide()
+    cmd_layout.addWidget(confirm_banner)
+
+    # Hero Status Strip Card
+    hero_card = QtWidgets.QFrame()
+    hero_card.setObjectName("auroraCard")
+    hero_row = QtWidgets.QHBoxLayout(hero_card)
+    hero_row.setContentsMargins(14, 11, 14, 11)
+    hero_sub = QtWidgets.QLabel()
+    hero_sub.setStyleSheet("font-size: 13.5px; font-weight: 600;")
+    hero_stop_btn = QtWidgets.QPushButton()
+    hero_stop_btn.setObjectName("auroraDanger")
+    hero_stop_btn.clicked.connect(lambda: asyncio.run_coroutine_threadsafe(orch.trigger_emergency_stop("Command bar"), loop))
+    hero_stop_btn.hide()
+    hero_row.addWidget(hero_sub, 1)
+    hero_row.addWidget(hero_stop_btn)
+    cmd_layout.addWidget(hero_card)
+
+    # Centerpiece: Live Intent & Execution Timeline Card
+    timeline_card = QtWidgets.QFrame()
+    timeline_card.setObjectName("auroraCard")
+    tl_layout = QtWidgets.QVBoxLayout(timeline_card)
+    tl_layout.setContentsMargins(14, 12, 14, 12)
+    tl_layout.setSpacing(8)
+
+    tl_head = QtWidgets.QHBoxLayout()
+    tl_title = QtWidgets.QLabel()
+    tl_title.setObjectName("mutedLabel")
+    tl_clear_btn = QtWidgets.QPushButton()
+    tl_head.addWidget(tl_title)
+    tl_head.addStretch(1)
+    tl_head.addWidget(tl_clear_btn)
+    tl_layout.addLayout(tl_head)
+
+    tl_empty = QtWidgets.QLabel()
+    tl_empty.setObjectName("mutedLabel")
+    tl_empty.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+    tl_layout.addWidget(tl_empty)
+
+    timeline_list = QtWidgets.QListWidget()
+    timeline_list.hide()
+    tl_layout.addWidget(timeline_list, 1)
+
+    def _clear_timeline() -> None:
+        timeline_list.clear()
+        timeline_list.hide()
+        tl_empty.show()
+
+    tl_clear_btn.clicked.connect(_clear_timeline)
+    cmd_layout.addWidget(timeline_card, 1)
+
+    # Bottom Command & Mode Control Dock
+    dock_card = QtWidgets.QFrame()
+    dock_card.setObjectName("auroraCard")
+    dock_layout = QtWidgets.QVBoxLayout(dock_card)
+    dock_layout.setContentsMargins(12, 10, 12, 10)
+    dock_layout.setSpacing(9)
+
+    worker_row = QtWidgets.QHBoxLayout()
+    goal_input = QtWidgets.QLineEdit()
+    dispatch_btn = QtWidgets.QPushButton()
+    dispatch_btn.setObjectName("auroraPrimary")
+
+    def _dispatch_goal() -> None:
+        goal = goal_input.text().strip()
+        if goal:
+            goal_input.clear()
+            asyncio.run_coroutine_threadsafe(orch.start_worker_task(goal), loop)
+
+    goal_input.returnPressed.connect(_dispatch_goal)
+    dispatch_btn.clicked.connect(_dispatch_goal)
+    worker_row.addWidget(goal_input, 1)
+    worker_row.addWidget(dispatch_btn)
+    dock_layout.addLayout(worker_row)
+
+    controls_row = QtWidgets.QHBoxLayout()
+    controls_row.setSpacing(8)
+
     mode_combo = QtWidgets.QComboBox()
     mode_combo.addItems(["", ""])
     mode_combo.setCurrentIndex(0 if orch.config.operating_mode == OperatingMode.GUIDE else 1)
@@ -119,7 +274,7 @@ def main() -> None:
             orch.save_config(),
         )
     )
-    header_controls.addWidget(mode_combo)
+    controls_row.addWidget(mode_combo)
 
     trig_combo = QtWidgets.QComboBox()
     trig_combo.addItems(["", ""])
@@ -134,7 +289,7 @@ def main() -> None:
             orch.save_config(),
         )
     )
-    header_controls.addWidget(trig_combo)
+    controls_row.addWidget(trig_combo)
 
     audio_combo = QtWidgets.QComboBox()
     audio_combo.addItems(["", ""])
@@ -144,33 +299,15 @@ def main() -> None:
             AudioMonitoringMode.SPEAKER if idx == 0 else AudioMonitoringMode.HEADSET
         )
     )
-    header_controls.addWidget(audio_combo)
+    controls_row.addWidget(audio_combo)
 
     dry_check = QtWidgets.QCheckBox()
     dry_check.setChecked(orch.config.dry_run)
     dry_check.toggled.connect(lambda v: (setattr(orch.config, "dry_run", v), orch.save_config()))
-    header_controls.addWidget(dry_check)
-    header_controls.addStretch(1)
-    t1_layout.addLayout(header_controls)
+    controls_row.addWidget(dry_check)
 
-    # Worker dispatch bar
-    worker_row = QtWidgets.QHBoxLayout()
-    goal_input = QtWidgets.QLineEdit()
-    worker_row.addWidget(goal_input, 1)
-    dispatch_btn = QtWidgets.QPushButton()
+    controls_row.addStretch(1)
 
-    def _dispatch_goal() -> None:
-        goal = goal_input.text().strip()
-        if goal:
-            goal_input.clear()
-            asyncio.run_coroutine_threadsafe(orch.start_worker_task(goal), loop)
-
-    dispatch_btn.clicked.connect(_dispatch_goal)
-    worker_row.addWidget(dispatch_btn)
-    t1_layout.addLayout(worker_row)
-
-    # Diagnostics
-    diag_row = QtWidgets.QHBoxLayout()
     btn_overlay = QtWidgets.QPushButton()
     btn_overlay.clicked.connect(
         lambda: (
@@ -187,22 +324,22 @@ def main() -> None:
                     rect=NormalizedRect(480, 310, 40, 40),
                     style=AnnotationStyle.ARROW,
                     label=orch.t("diag_arrow_label"),
-                    color_hex="#34D399",
+                    color_hex=AURORA_GLASS.aurora_cyan,
                     from_point=NormalizedPoint(240, 180),
                     ttl_seconds=4.5,
                 )
             ),
         )
     )
-    diag_row.addWidget(btn_overlay)
+    controls_row.addWidget(btn_overlay)
 
     btn_capture = QtWidgets.QPushButton()
     btn_capture.clicked.connect(lambda: asyncio.run_coroutine_threadsafe(orch.run_screen_capture_demo(), loop))
-    diag_row.addWidget(btn_capture)
+    controls_row.addWidget(btn_capture)
 
     btn_uia = QtWidgets.QPushButton()
     btn_uia.clicked.connect(lambda: asyncio.run_coroutine_threadsafe(orch.run_uia_demo(), loop))
-    diag_row.addWidget(btn_uia)
+    controls_row.addWidget(btn_uia)
 
     btn_gate = QtWidgets.QPushButton()
     btn_gate.clicked.connect(
@@ -219,36 +356,33 @@ def main() -> None:
             ),
         )
     )
-    diag_row.addWidget(btn_gate)
-    t1_layout.addLayout(diag_row)
+    controls_row.addWidget(btn_gate)
+    dock_layout.addLayout(controls_row)
 
-    cap_label = QtWidgets.QLabel()
-    uia_label = QtWidgets.QLabel()
-    has_cap = [False]
-    has_uia = [False]
+    # Kbd Footer Row
+    kbd_row = QtWidgets.QHBoxLayout()
+    kbd_row.setSpacing(6)
+    for key_cap in ("Ctrl+Space", "Right Alt", "Esc×2"):
+        cap = QtWidgets.QLabel(key_cap)
+        cap.setObjectName("kbdCap")
+        kbd_row.addWidget(cap)
+    kbd_row.addStretch(1)
+    cap_status = QtWidgets.QLabel()
+    cap_status.setObjectName("mutedLabel")
+    kbd_row.addWidget(cap_status)
+    dock_layout.addLayout(kbd_row)
+    cmd_layout.addWidget(dock_card)
+    stack.addWidget(page_cmd)
 
-    def _on_cap(s: str) -> None:
-        has_cap[0] = True
-        cap_label.setText(s)
-
-    def _on_uia(s: str) -> None:
-        has_uia[0] = True
-        uia_label.setText(s)
-
-    bridge.capture_summary_signal.connect(_on_cap)
-    bridge.uia_summary_signal.connect(_on_uia)
-    t1_layout.addWidget(cap_label)
-    t1_layout.addWidget(uia_label)
-
-    log_view = QtWidgets.QPlainTextEdit()
-    log_view.setReadOnly(True)
-    bridge.log_signal.connect(lambda msg: log_view.appendPlainText(f"[{datetime.now().strftime('%H:%M:%S')}] {msg}"))
-    t1_layout.addWidget(log_view, 1)
-    tabs.addTab(tab1, "")
-
-    # --- Tab 2: Models & Keys ---
-    tab2 = QtWidgets.QWidget()
-    form = QtWidgets.QFormLayout(tab2)
+    # ================= Page 1: Aurora Settings =================
+    page_settings = QtWidgets.QScrollArea()
+    page_settings.setWidgetResizable(True)
+    page_settings.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
+    settings_inner = QtWidgets.QFrame()
+    settings_inner.setObjectName("auroraCard")
+    form = QtWidgets.QFormLayout(settings_inner)
+    form.setContentsMargins(18, 16, 18, 16)
+    form.setSpacing(10)
 
     lbl_ui_lang = QtWidgets.QLabel()
     settings_lang_combo = QtWidgets.QComboBox()
@@ -332,22 +466,35 @@ def main() -> None:
         key_inputs.append((provider, inp, save_btn))
 
     reset_btn = QtWidgets.QPushButton()
+    reset_btn.setObjectName("auroraDanger")
     form.addRow("", reset_btn)
-    tabs.addTab(tab2, "")
+    page_settings.setWidget(settings_inner)
+    stack.addWidget(page_settings)
 
-    # --- Tab 3: Trace Inspector ---
-    tab3 = QtWidgets.QWidget()
-    t3_layout = QtWidgets.QHBoxLayout(tab3)
+    # ================= Page 2: Trace Inspector =================
+    page_trace = QtWidgets.QWidget()
+    t3_layout = QtWidgets.QHBoxLayout(page_trace)
+    t3_layout.setContentsMargins(0, 0, 0, 0)
+    t3_layout.setSpacing(12)
+
+    s_card = QtWidgets.QFrame()
+    s_card.setObjectName("auroraCard")
+    s_layout = QtWidgets.QVBoxLayout(s_card)
     session_list = QtWidgets.QListWidget()
+    s_layout.addWidget(session_list)
+    t3_layout.addWidget(s_card, 1)
+
+    e_card = QtWidgets.QFrame()
+    e_card.setObjectName("auroraCard")
+    e_layout = QtWidgets.QVBoxLayout(e_card)
     event_list = QtWidgets.QListWidget()
     preview_label = QtWidgets.QLabel()
+    preview_label.setObjectName("mutedLabel")
     preview_label.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-
-    right_col = QtWidgets.QVBoxLayout()
-    right_col.addWidget(event_list, 2)
-    right_col.addWidget(preview_label, 1)
-    t3_layout.addWidget(session_list, 1)
-    t3_layout.addLayout(right_col, 2)
+    e_layout.addWidget(event_list, 2)
+    e_layout.addWidget(preview_label, 1)
+    t3_layout.addWidget(e_card, 2)
+    stack.addWidget(page_trace)
 
     current_session_dir: list[Path | None] = [None]
     loaded_events: list[object] = []
@@ -388,7 +535,35 @@ def main() -> None:
     event_list.currentRowChanged.connect(_on_select_event)
     bridge.traces_changed_signal.connect(_reload_sessions)
     _reload_sessions()
-    tabs.addTab(tab3, "")
+
+    # Connect Timeline & State Signals
+    def _on_log(msg: str) -> None:
+        tl_empty.hide()
+        timeline_list.show()
+        timeline_list.insertItem(0, f"[{datetime.now().strftime('%H:%M:%S')}]  {msg}")
+        while timeline_list.count() > 80:
+            timeline_list.takeItem(timeline_list.count() - 1)
+
+    def _on_hud_update(state: LiveSessionState, _mode: OperatingMode, _dry: bool, subtitle: str, awaiting: bool) -> None:
+        phase = state.visual_phase
+        phase_lbl.setText(f"· {orch.t(f'phase_{phase.value}')}")
+        hero_sub.setText(subtitle)
+        hero_stop_btn.setVisible(phase.value == "executing")
+        confirm_banner.setVisible(awaiting)
+        if awaiting:
+            cf_lbl.setText(f"{orch.t('confirm_banner_title')} · {subtitle}")
+
+    def _on_error_banner(msg: object) -> None:
+        if msg:
+            err_lbl.setText(str(msg))
+            error_banner.show()
+        else:
+            error_banner.hide()
+
+    bridge.log_signal.connect(_on_log)
+    bridge.hud_signal.connect(_on_hud_update)
+    bridge.error_banner_signal.connect(_on_error_banner)
+    bridge.capture_summary_signal.connect(cap_status.setText)
 
     # System Tray Icon
     tray = QtWidgets.QSystemTrayIcon(app.style().standardIcon(QtWidgets.QStyle.StandardPixmap.SP_ComputerIcon), app)
@@ -410,15 +585,24 @@ def main() -> None:
             hud.set_language(orch.resolved_language)
             if not orch.is_live_active:
                 hud.update_state(LiveSessionState.IDLE, orch.config.operating_mode, orch.config.dry_run, t("hud_ready"))
+                hero_sub.setText(t("hud_ready"))
+                phase_lbl.setText(f"· {t('phase_standby')}")
 
             window.setWindowTitle(t("window_title"))
-            tabs.setTabText(0, t("tab_live"))
-            tabs.setTabText(1, t("tab_models"))
-            tabs.setTabText(2, t("tab_trace"))
+            nav_btns[0].setText(t("nav_command"))
+            nav_btns[1].setText(t("nav_settings"))
+            nav_btns[2].setText(t("nav_traces"))
 
-            title_lbl.setText(t("header_hint"))
             live_btn.setText(t("btn_live"))
             hud_btn.setText(t("btn_hud"))
+            hero_stop_btn.setText(f"{t('hud_stop')}  Esc×2")
+            err_dismiss_btn.setText(t("error_dismiss"))
+            cf_ok_btn.setText(t("hud_confirm"))
+            cf_no_btn.setText(t("hud_cancel"))
+
+            tl_title.setText(t("timeline_header"))
+            tl_clear_btn.setText(t("timeline_clear"))
+            tl_empty.setText(f"{t('timeline_empty_title')}\n{t('timeline_empty_subtitle')}")
 
             mode_combo.setItemText(0, t("mode_guide_full"))
             mode_combo.setItemText(1, t("mode_act_full"))
@@ -434,10 +618,6 @@ def main() -> None:
             btn_capture.setText(t("diag_capture"))
             btn_uia.setText(t("diag_uia"))
             btn_gate.setText(t("diag_gate"))
-            if not has_cap[0]:
-                cap_label.setText(t("last_capture_empty"))
-            if not has_uia[0]:
-                uia_label.setText(t("last_uia_empty"))
 
             lang_labels = {
                 AppLanguage.SYSTEM: t("lang_system"),

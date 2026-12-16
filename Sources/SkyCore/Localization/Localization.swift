@@ -194,6 +194,28 @@ public enum L10n {
         case traceEventsSuffix
         case traceTimelineTitle
         case traceSnapshotPreview
+
+        // Aurora UI New Keys
+        case phaseStandby
+        case phaseListening
+        case phaseThinking
+        case phaseExecuting
+        case navCommand
+        case navSettings
+        case navTraces
+        case timelineHeader
+        case timelineClear
+        case timelineEmptyTitle
+        case timelineEmptySubtitle
+        case quickActionsTitle
+        case permissionsBannerTitle
+        case permissionsBannerFix
+        case errorBannerDismiss
+        case confirmBannerTitle
+        case hudStopAction
+        case kbdToggleLabel
+        case kbdPTTLabel
+        case kbdStopLabel
     }
 
     private static let enTable: [Key: String] = [
@@ -306,6 +328,27 @@ public enum L10n {
         .traceEventsSuffix: "events",
         .traceTimelineTitle: "Event Timeline",
         .traceSnapshotPreview: "Snapshot Preview",
+
+        .phaseStandby: "Standby",
+        .phaseListening: "Listening",
+        .phaseThinking: "Thinking",
+        .phaseExecuting: "Executing",
+        .navCommand: "Command",
+        .navSettings: "Settings",
+        .navTraces: "Traces",
+        .timelineHeader: "Live Intent & Execution Timeline",
+        .timelineClear: "Clear",
+        .timelineEmptyTitle: "Ready for voice or command",
+        .timelineEmptySubtitle: "Press ⌃Space to speak naturally, or try a quick self-test below to preview Aurora overlay annotations.",
+        .quickActionsTitle: "Quick Self-Test",
+        .permissionsBannerTitle: "macOS permissions required for full screen & input control",
+        .permissionsBannerFix: "Details",
+        .errorBannerDismiss: "Dismiss",
+        .confirmBannerTitle: "High-Risk Action Confirmation",
+        .hudStopAction: "Stop",
+        .kbdToggleLabel: "Live",
+        .kbdPTTLabel: "PTT",
+        .kbdStopLabel: "Stop",
     ]
 
     private static let zhHansTable: [Key: String] = [
@@ -418,5 +461,26 @@ public enum L10n {
         .traceEventsSuffix: "条事件",
         .traceTimelineTitle: "事件时间线",
         .traceSnapshotPreview: "快照预览",
+
+        .phaseStandby: "待命",
+        .phaseListening: "聆听中",
+        .phaseThinking: "思考中",
+        .phaseExecuting: "执行中",
+        .navCommand: "指挥台",
+        .navSettings: "模型与设置",
+        .navTraces: "轨迹回看",
+        .timelineHeader: "实时意图与执行时间轴",
+        .timelineClear: "清空",
+        .timelineEmptyTitle: "随时待命，等你开口或下达指令",
+        .timelineEmptySubtitle: "按下 ⌃Space 开启实时语音同屏，或在下方输入多步指令、一键体验极光屏幕标注。",
+        .quickActionsTitle: "快速自检",
+        .permissionsBannerTitle: "尚有 macOS 系统权限未授权，将影响录屏或控屏",
+        .permissionsBannerFix: "展开授权",
+        .errorBannerDismiss: "忽略",
+        .confirmBannerTitle: "高危操作安全确认",
+        .hudStopAction: "停止",
+        .kbdToggleLabel: "语音",
+        .kbdPTTLabel: "按住说",
+        .kbdStopLabel: "急停",
     ]
 }
