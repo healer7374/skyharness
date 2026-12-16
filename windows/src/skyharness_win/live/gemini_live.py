@@ -11,6 +11,7 @@ from typing import Any
 import websockets
 
 from ..core.config import CredentialStore, KeyringCredentialStore, ProviderEndpointConfig, ProviderKind
+from ..core.i18n import L10n, ResolvedLanguage, VoiceLanguagePreference
 from ..core.models import (
     OperatingMode,
     RealtimeSessionEvent,
@@ -367,16 +368,22 @@ class GeminiLiveClient:
         return events
 
     @staticmethod
-    def default_system_instruction(mode: OperatingMode) -> str:
+    def default_system_instruction(
+        mode: OperatingMode,
+        ui_language: ResolvedLanguage = ResolvedLanguage.EN,
+        voice_preference: VoiceLanguagePreference = VoiceLanguagePreference.FOLLOW_UI,
+    ) -> str:
         mode_note = (
             "Current mode is GUIDE: NEVER click or type; use highlight_region and draw_arrow to guide the user visually."
             if mode == OperatingMode.GUIDE
             else "Current mode is ACT: use Fast Path tools for instant single actions and dispatch_task for complex multi-step workflows."
         )
+        lang_note = L10n.language_instruction(ui_language, voice_preference)
         return (
             "You are SkyHarness for Windows, a concise real-time desktop voice assistant seeing the user's live screen.\n"
             "All coordinates use normalized [0, 1000] where (0,0) is top-left and (1000,1000) is bottom-right.\n"
             f"{mode_note}\n"
+            f"{lang_note}\n"
             "When a high-risk action awaits confirmation and the user confirms or cancels verbally, call confirm_pending_action.\n"
             "If the user redirects a running background task, call steer_task. Keep spoken responses brief and natural."
         )

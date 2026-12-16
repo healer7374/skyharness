@@ -12,30 +12,44 @@ struct SkyHarnessApp: App {
     }
 
     var body: some Scene {
-        Window("SkyHarness Control Center", id: "dashboard") {
+        Window(controller.t(.windowTitle), id: "dashboard") {
             ControlCenterView(controller: controller)
-                .frame(minWidth: 780, minHeight: 600)
+                .frame(minWidth: 820, minHeight: 620)
         }
 
         MenuBarExtra("SkyHarness", systemImage: controller.isLiveSessionActive ? "waveform.circle.fill" : "waveform.circle") {
-            Button(controller.isLiveSessionActive ? "Stop Live Session (⌃Space)" : "Start Live Session (⌃Space)") {
+            Button(controller.isLiveSessionActive ? controller.t(.menuStopLive) : controller.t(.menuStartLive)) {
                 controller.toggleLiveSession()
             }
-            Button(controller.hudVisible ? "Hide Floating HUD" : "Show Floating HUD") {
+            Button(controller.hudVisible ? controller.t(.hideHUD) : controller.t(.showHUD)) {
                 controller.toggleHUD()
             }
-            Button("Switch Mode (\(controller.config.operatingMode == .guide ? "Guide -> Act" : "Act -> Guide"))") {
+            Button(controller.config.operatingMode == .guide ? controller.t(.menuSwitchToAct) : controller.t(.menuSwitchToGuide)) {
                 controller.toggleOperatingMode()
             }
             Divider()
-            Button("Test Overlay Highlight") { controller.runOverlayDemo() }
-            Button("Test Screen Capture") { controller.runScreenCaptureDemo() }
-            Button("Test AX Tree Inspect") { controller.runAXInspectionDemo() }
+            Menu(controller.t(.labelInterfaceLanguage)) {
+                ForEach(AppLanguage.allCases, id: \.self) { lang in
+                    Button {
+                        controller.setAppLanguage(lang)
+                    } label: {
+                        if controller.config.appLanguage == lang {
+                            Text("✓ \(controller.t(controller.languageKey(lang)))")
+                        } else {
+                            Text(controller.t(controller.languageKey(lang)))
+                        }
+                    }
+                }
+            }
             Divider()
-            Button("Emergency Stop (Double Esc)") {
+            Button(controller.t(.menuTestOverlay)) { controller.runOverlayDemo() }
+            Button(controller.t(.menuTestCapture)) { controller.runScreenCaptureDemo() }
+            Button(controller.t(.menuTestAX)) { controller.runAXInspectionDemo() }
+            Divider()
+            Button(controller.t(.menuEmergencyStop)) {
                 controller.triggerEmergencyStop(source: "Menu bar")
             }
-            Button("Quit SkyHarness") {
+            Button(controller.t(.menuQuit)) {
                 NSApplication.shared.terminate(nil)
             }
         }
@@ -48,13 +62,13 @@ private struct ControlCenterView: View {
     var body: some View {
         TabView {
             LiveControlTab(controller: controller)
-                .tabItem { Label("Live & Control", systemImage: "waveform") }
+                .tabItem { Label(controller.t(.tabLiveControl), systemImage: "waveform") }
 
             ModelsConfigTab(controller: controller)
-                .tabItem { Label("Models & Keys", systemImage: "cpu") }
+                .tabItem { Label(controller.t(.tabModelsKeys), systemImage: "cpu") }
 
             TraceInspectorTab(controller: controller)
-                .tabItem { Label("Trace Inspector", systemImage: "list.bullet.rectangle") }
+                .tabItem { Label(controller.t(.tabTraceInspector), systemImage: "list.bullet.rectangle") }
         }
         .padding(12)
     }
@@ -80,57 +94,77 @@ private struct LiveControlTab: View {
     }
 
     private var headerBar: some View {
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text("SkyHarness macOS")
-                    .font(.title2.bold())
-                Text("⌃Space: Toggle Live • Right Option: Push-to-Talk • Double Esc: Emergency Stop")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            Spacer()
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(controller.t(.appTitleMac))
+                        .font(.title2.bold())
+                    Text(controller.t(.hotkeyHintMac))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
 
-            Picker("Mode", selection: Binding(
-                get: { controller.config.operatingMode },
-                set: { if $0 != controller.config.operatingMode { controller.toggleOperatingMode() } }
-            )) {
-                Text("Guide").tag(OperatingMode.guide)
-                Text("Act").tag(OperatingMode.act)
-            }
-            .pickerStyle(.segmented)
-            .frame(width: 130)
+                // One-click hot-switching language selector right in the header bar
+                Picker(controller.t(.labelInterfaceLanguage), selection: Binding(
+                    get: { controller.config.appLanguage },
+                    set: { controller.setAppLanguage($0) }
+                )) {
+                    ForEach(AppLanguage.allCases, id: \.self) { lang in
+                        Text(controller.t(controller.languageKey(lang))).tag(lang)
+                    }
+                }
+                .labelsHidden()
+                .frame(width: 112)
 
-            Picker("Trigger", selection: $controller.config.voiceTriggerMode) {
-                Text("Toggle").tag(VoiceTriggerMode.toggleSession)
-                Text("PTT").tag(VoiceTriggerMode.pushToTalk)
+                Button(controller.isLiveSessionActive ? controller.t(.stopLive) : controller.t(.startLive)) {
+                    controller.toggleLiveSession()
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(controller.isLiveSessionActive ? .red : .accentColor)
             }
-            .pickerStyle(.segmented)
-            .frame(width: 130)
 
-            Toggle("Dry-Run", isOn: Binding(
-                get: { controller.config.dryRun },
-                set: { controller.setDryRun($0) }
-            ))
-            .toggleStyle(.switch)
+            HStack(spacing: 12) {
+                Picker("", selection: Binding(
+                    get: { controller.config.operatingMode },
+                    set: { if $0 != controller.config.operatingMode { controller.toggleOperatingMode() } }
+                )) {
+                    Text(controller.t(.modeGuide)).tag(OperatingMode.guide)
+                    Text(controller.t(.modeAct)).tag(OperatingMode.act)
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .frame(width: 165)
 
-            Button(controller.isLiveSessionActive ? "Stop Live" : "Start Live") {
-                controller.toggleLiveSession()
+                Picker("", selection: $controller.config.voiceTriggerMode) {
+                    Text(controller.t(.triggerToggle)).tag(VoiceTriggerMode.toggleSession)
+                    Text(controller.t(.triggerPTT)).tag(VoiceTriggerMode.pushToTalk)
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .frame(width: 165)
+
+                Toggle(controller.t(.dryRun), isOn: Binding(
+                    get: { controller.config.dryRun },
+                    set: { controller.setDryRun($0) }
+                ))
+                .toggleStyle(.switch)
+
+                Spacer()
             }
-            .buttonStyle(.borderedProminent)
-            .tint(controller.isLiveSessionActive ? .red : .accentColor)
         }
     }
 
     private var permissionsGroup: some View {
-        GroupBox("macOS TCC Permissions") {
+        GroupBox(controller.t(.sectionPermissions)) {
             VStack(spacing: 8) {
-                permissionRow("Screen Recording (ScreenCaptureKit)", granted: controller.screenRecordingGranted, action: controller.requestScreenRecordingPermission)
-                permissionRow("Accessibility (AXUIElement & CGEvent)", granted: controller.accessibilityGranted, action: controller.requestAccessibilityPermission)
-                permissionRow("Microphone (AVAudioEngine Hardware AEC)", granted: controller.microphoneGranted, action: controller.requestMicrophonePermission)
+                permissionRow(controller.t(.permScreenRecording), granted: controller.screenRecordingGranted, action: controller.requestScreenRecordingPermission)
+                permissionRow(controller.t(.permAccessibility), granted: controller.accessibilityGranted, action: controller.requestAccessibilityPermission)
+                permissionRow(controller.t(.permMicrophone), granted: controller.microphoneGranted, action: controller.requestMicrophonePermission)
                 HStack {
                     Spacer()
-                    Button("Show/Hide HUD") { controller.toggleHUD() }.controlSize(.small)
-                    Button("Refresh Permissions") { controller.refreshPermissions() }.controlSize(.small)
+                    Button(controller.t(.showHideHUD)) { controller.toggleHUD() }.controlSize(.small)
+                    Button(controller.t(.permRefresh)) { controller.refreshPermissions() }.controlSize(.small)
                 }
             }
             .padding(6)
@@ -144,25 +178,25 @@ private struct LiveControlTab: View {
             Text(title)
             Spacer()
             if granted {
-                Text("Granted").foregroundStyle(.secondary).font(.caption)
+                Text(controller.t(.permGranted)).foregroundStyle(.secondary).font(.caption)
             } else {
-                Button("Request", action: action).controlSize(.small)
+                Button(controller.t(.permRequest), action: action).controlSize(.small)
             }
         }
     }
 
     private var workerDispatchGroup: some View {
-        GroupBox("Slow Path Async Worker Test (\(controller.config.workerProvider.kind.displayName) — \(controller.config.workerProvider.model))") {
+        GroupBox("\(controller.t(.sectionWorkerPrefix)) (\(controller.config.workerProvider.kind.displayName) — \(controller.config.workerProvider.model))") {
             HStack(spacing: 10) {
-                TextField("Describe a multi-step desktop goal to test the async Worker...", text: $manualGoal)
+                TextField(controller.t(.workerGoalPlaceholder), text: $manualGoal)
                     .textFieldStyle(.roundedBorder)
                 if controller.isWorkerRunning {
-                    Button("Cancel Worker") {
+                    Button(controller.t(.workerCancel)) {
                         controller.cancelWorkerTask()
                     }
                     .tint(.red)
                 } else {
-                    Button("Dispatch Task") {
+                    Button(controller.t(.workerDispatch)) {
                         let goal = manualGoal
                         manualGoal = ""
                         controller.startWorkerTask(goal: goal)
@@ -176,30 +210,37 @@ private struct LiveControlTab: View {
     }
 
     private var diagnosticsGroup: some View {
-        GroupBox("Native Capabilities Self-Test") {
+        GroupBox(controller.t(.sectionDiagnostics)) {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 8) {
-                    Button("1. Overlay Highlight") { controller.runOverlayDemo() }
-                    Button("2. Privacy Screen Capture") { controller.runScreenCaptureDemo() }
-                    Button("3. Inspect AX Tree") { controller.runAXInspectionDemo() }
-                    Button("4. High-Risk Confirmation") { controller.runHighRiskGateDemo() }
+                    Button(controller.t(.diagOverlay)) { controller.runOverlayDemo() }
+                    Button(controller.t(.diagCapture)) { controller.runScreenCaptureDemo() }
+                    Button(controller.t(.diagAX)) { controller.runAXInspectionDemo() }
+                    Button(controller.t(.diagHighRisk)) { controller.runHighRiskGateDemo() }
                     if controller.emergencyStopped || controller.humanTakeoverActive {
-                        Button("Clear Stop Lock") { controller.clearStopFlags() }
+                        Button(controller.t(.diagClearStopLock)) { controller.clearStopFlags() }
                             .tint(.green)
                     }
                 }
                 .buttonStyle(.bordered)
 
-                LabeledContent("Last Capture", value: controller.lastCaptureSummary)
-                LabeledContent("Last AX Tree", value: controller.lastAXSummary)
-                LabeledContent("Trace Dir", value: controller.traceSessionPath).textSelection(.enabled)
+                LabeledContent(
+                    controller.t(.diagLastCapture),
+                    value: controller.lastCaptureSummary.isEmpty ? controller.t(.diagNotCaptured) : controller.lastCaptureSummary
+                )
+                LabeledContent(
+                    controller.t(.diagLastAX),
+                    value: controller.lastAXSummary.isEmpty ? controller.t(.diagNotInspected) : controller.lastAXSummary
+                )
+                LabeledContent(controller.t(.diagTraceDir), value: controller.traceSessionPath)
+                    .textSelection(.enabled)
             }
             .padding(6)
         }
     }
 
     private var logGroup: some View {
-        GroupBox("Runtime Event Log") {
+        GroupBox(controller.t(.sectionEventLog)) {
             VStack(alignment: .leading, spacing: 4) {
                 ForEach(Array(controller.statusLog.prefix(15).enumerated()), id: \.offset) { _, line in
                     Text(line)
@@ -212,7 +253,7 @@ private struct LiveControlTab: View {
     }
 }
 
-// MARK: - Tab 2: Models, Custom Endpoints & Keychain Credentials
+// MARK: - Tab 2: Models, Language, Custom Endpoints & Keychain Credentials
 
 private struct ModelsConfigTab: View {
     @ObservedObject var controller: SkyAppController
@@ -222,16 +263,33 @@ private struct ModelsConfigTab: View {
 
     var body: some View {
         Form {
-            Section("Fast Path — Realtime Front-End (Gemini Live)") {
-                TextField("Live Model", text: $controller.config.liveProvider.model)
-                TextField("Custom Base URL (optional)", text: Binding(
+            Section(controller.t(.sectionLanguage)) {
+                Picker(controller.t(.labelInterfaceLanguage), selection: Binding(
+                    get: { controller.config.appLanguage },
+                    set: { controller.setAppLanguage($0) }
+                )) {
+                    ForEach(AppLanguage.allCases, id: \.self) { lang in
+                        Text(controller.t(controller.languageKey(lang))).tag(lang)
+                    }
+                }
+
+                Picker(controller.t(.labelVoiceLanguage), selection: $controller.config.voiceLanguagePreference) {
+                    ForEach(VoiceLanguagePreference.allCases, id: \.self) { pref in
+                        Text(controller.t(controller.voiceLanguageKey(pref))).tag(pref)
+                    }
+                }
+            }
+
+            Section(controller.t(.sectionFastPath)) {
+                TextField(controller.t(.labelLiveModel), text: $controller.config.liveProvider.model)
+                TextField(controller.t(.labelCustomBaseURL), text: Binding(
                     get: { controller.config.liveProvider.baseURL ?? "" },
                     set: { controller.config.liveProvider.baseURL = $0.isEmpty ? nil : $0 }
                 ))
             }
 
-            Section("Slow Path — Pluggable Background Worker") {
-                Picker("Worker Provider", selection: $controller.config.workerProvider.kind) {
+            Section(controller.t(.sectionSlowPath)) {
+                Picker(controller.t(.labelWorkerProvider), selection: $controller.config.workerProvider.kind) {
                     ForEach(ProviderKind.allCases, id: \.self) { kind in
                         Text(kind.displayName).tag(kind)
                     }
@@ -246,31 +304,31 @@ private struct ModelsConfigTab: View {
                         controller.config.workerProvider.model = "gpt-4.1"
                     }
                 }
-                TextField("Worker Model ID", text: $controller.config.workerProvider.model)
-                TextField("Custom Base URL (OpenRouter / Ollama / Gateway)", text: Binding(
+                TextField(controller.t(.labelWorkerModelID), text: $controller.config.workerProvider.model)
+                TextField(controller.t(.labelWorkerBaseURL), text: Binding(
                     get: { controller.config.workerProvider.baseURL ?? "" },
                     set: { controller.config.workerProvider.baseURL = $0.isEmpty ? nil : $0 }
                 ))
             }
 
-            Section("API Keys (macOS Keychain — Env vars override)") {
-                keyRow("Gemini (GEMINI_API_KEY)", provider: .gemini, text: $geminiKey)
-                keyRow("Anthropic (ANTHROPIC_API_KEY)", provider: .anthropic, text: $anthropicKey)
-                keyRow("OpenAI-Compat (OPENAI_API_KEY)", provider: .openAICompatible, text: $openAIKey)
+            Section(controller.t(.sectionAPIKeys)) {
+                keyRow(controller.t(.keyGeminiLabel), provider: .gemini, text: $geminiKey)
+                keyRow(controller.t(.keyAnthropicLabel), provider: .anthropic, text: $anthropicKey)
+                keyRow(controller.t(.keyOpenAILabel), provider: .openAICompatible, text: $openAIKey)
             }
 
-            Section("Adaptive Streaming & Persistence") {
-                LabeledContent("Frame Diff Threshold (MAD)") {
+            Section(controller.t(.sectionAdaptive)) {
+                LabeledContent(controller.t(.labelFrameDiffThreshold)) {
                     Stepper(value: $controller.config.frameDiffThreshold, in: 1...30, step: 1) {
                         Text("\(Int(controller.config.frameDiffThreshold))")
                     }
                 }
-                LabeledContent("Static Idle Heartbeat") {
+                LabeledContent(controller.t(.labelStaticHeartbeat)) {
                     Stepper(value: $controller.config.idleHeartbeatSeconds, in: 2...15, step: 1) {
                         Text("\(Int(controller.config.idleHeartbeatSeconds))s")
                     }
                 }
-                Button("Reset All Settings to Defaults", role: .destructive) {
+                Button(controller.t(.buttonResetSettings), role: .destructive) {
                     controller.resetConfiguration()
                 }
             }
@@ -282,10 +340,10 @@ private struct ModelsConfigTab: View {
         HStack {
             Text(title).frame(width: 220, alignment: .leading)
             SecureField(
-                controller.hasAPIKey(for: provider) ? "Configured (Keychain or Env)" : "Paste key...",
+                controller.hasAPIKey(for: provider) ? controller.t(.keyConfiguredPlaceholder) : controller.t(.keyPastePlaceholder),
                 text: text
             )
-            Button("Save") {
+            Button(controller.t(.keySave)) {
                 controller.saveAPIKey(text.wrappedValue, for: provider)
                 text.wrappedValue = ""
             }
@@ -304,10 +362,10 @@ private struct TraceInspectorTab: View {
         HSplitView {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
-                    Text("Recorded Sessions")
+                    Text(controller.t(.traceRecordedSessions))
                         .font(.headline)
                     Spacer()
-                    Button("Refresh") { controller.refreshTraceSessions() }
+                    Button(controller.t(.traceRefresh)) { controller.refreshTraceSessions() }
                         .controlSize(.small)
                 }
                 List(controller.traceSessions) { session in
@@ -319,7 +377,7 @@ private struct TraceInspectorTab: View {
                             Text(session.sessionID)
                                 .font(.system(.caption, design: .monospaced))
                                 .lineLimit(1)
-                            Text("\(session.eventCount) events")
+                            Text("\(session.eventCount) \(controller.t(.traceEventsSuffix))")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                         }
@@ -330,7 +388,7 @@ private struct TraceInspectorTab: View {
             .frame(minWidth: 210, maxWidth: 260)
 
             VStack(alignment: .leading, spacing: 8) {
-                Text("Event Timeline (\(controller.selectedTraceEvents.count))")
+                Text("\(controller.t(.traceTimelineTitle)) (\(controller.selectedTraceEvents.count))")
                     .font(.headline)
                 List(controller.selectedTraceEvents) { event in
                     Button {
@@ -367,7 +425,7 @@ private struct TraceInspectorTab: View {
 
     @ViewBuilder
     private func snapshotPreview(url: URL) -> some View {
-        GroupBox("Snapshot Preview: \(url.lastPathComponent)") {
+        GroupBox("\(controller.t(.traceSnapshotPreview)): \(url.lastPathComponent)") {
             if url.pathExtension.lowercased() == "jpg", let image = NSImage(contentsOf: url) {
                 Image(nsImage: image)
                     .resizable()

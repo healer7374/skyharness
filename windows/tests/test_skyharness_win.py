@@ -12,6 +12,7 @@ from skyharness_win.control.interrupts import DoubleEscapeDetector, PhysicalTake
 from skyharness_win.control.win32_input import resolve_vk_code
 from skyharness_win.core.config import ConfigStore, ProviderEndpointConfig, ProviderKind, SkyConfig
 from skyharness_win.core.geometry import CoordinateMapper, DisplayGeometry, NormalizedPoint, NormalizedRect, ScreenRect
+from skyharness_win.core.i18n import AppLanguage, L10n, ResolvedLanguage, VoiceLanguagePreference
 from skyharness_win.core.models import (
     AnnotationItem,
     AudioMonitoringMode,
@@ -370,4 +371,25 @@ def test_reconnect_backoff_and_session_resumption() -> None:
     assert len(evts) == 2
     assert evts[0].kind == "sessionResumptionHandleUpdated" and evts[0].text == "hdl-456"
     assert evts[1].kind == "serverGoAway" and evts[1].delay_seconds == 45.0
+
+
+def test_windows_i18n_and_backward_compatible_config(tmp_path: Path) -> None:
+    assert AppLanguage.SYSTEM.resolved("zh_CN") == ResolvedLanguage.ZH_HANS
+    assert AppLanguage.SYSTEM.resolved("en_US") == ResolvedLanguage.EN
+    assert L10n.text("mode_guide", ResolvedLanguage.ZH_HANS) == "引导模式"
+    assert L10n.text("mode_guide", ResolvedLanguage.EN) == "Guide"
+
+    zh_inst = L10n.language_instruction(ResolvedLanguage.ZH_HANS, VoiceLanguagePreference.FOLLOW_UI)
+    assert "Simplified Chinese" in zh_inst
+    auto_inst = L10n.language_instruction(ResolvedLanguage.EN, VoiceLanguagePreference.AUTO_DETECT)
+    assert "whichever spoken language" in auto_inst
+
+    # Pre-i18n config file loads cleanly with defaults
+    cfg_path = tmp_path / "legacy.json"
+    cfg_path.write_text(json.dumps({"operatingMode": "act", "dryRun": True}), encoding="utf-8")
+    loaded = ConfigStore(cfg_path).load()
+    assert loaded.operating_mode == OperatingMode.ACT
+    assert loaded.app_language == AppLanguage.SYSTEM
+    assert loaded.voice_language_preference == VoiceLanguagePreference.FOLLOW_UI
+
 

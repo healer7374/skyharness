@@ -59,6 +59,8 @@ public struct PrivacyConfig: Codable, Sendable, Equatable {
 }
 
 public struct SkyConfiguration: Codable, Sendable, Equatable {
+    public var appLanguage: AppLanguage
+    public var voiceLanguagePreference: VoiceLanguagePreference
     public var operatingMode: OperatingMode
     public var voiceTriggerMode: VoiceTriggerMode
     public var audioMonitoringMode: AudioMonitoringMode
@@ -73,6 +75,8 @@ public struct SkyConfiguration: Codable, Sendable, Equatable {
     public var idleHeartbeatSeconds: Double
 
     public init(
+        appLanguage: AppLanguage = .system,
+        voiceLanguagePreference: VoiceLanguagePreference = .followUI,
         operatingMode: OperatingMode = .guide,
         voiceTriggerMode: VoiceTriggerMode = .toggleSession,
         audioMonitoringMode: AudioMonitoringMode = .speaker,
@@ -94,6 +98,8 @@ public struct SkyConfiguration: Codable, Sendable, Equatable {
         frameDiffThreshold: Double = 6.0,
         idleHeartbeatSeconds: Double = 5.0
     ) {
+        self.appLanguage = appLanguage
+        self.voiceLanguagePreference = voiceLanguagePreference
         self.operatingMode = operatingMode
         self.voiceTriggerMode = voiceTriggerMode
         self.audioMonitoringMode = audioMonitoringMode
@@ -106,6 +112,25 @@ public struct SkyConfiguration: Codable, Sendable, Equatable {
         self.takeoverMoveThresholdPt = takeoverMoveThresholdPt
         self.frameDiffThreshold = frameDiffThreshold
         self.idleHeartbeatSeconds = idleHeartbeatSeconds
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = SkyConfiguration()
+        self.appLanguage = try c.decodeIfPresent(AppLanguage.self, forKey: .appLanguage) ?? d.appLanguage
+        self.voiceLanguagePreference = try c.decodeIfPresent(VoiceLanguagePreference.self, forKey: .voiceLanguagePreference) ?? d.voiceLanguagePreference
+        self.operatingMode = try c.decodeIfPresent(OperatingMode.self, forKey: .operatingMode) ?? d.operatingMode
+        self.voiceTriggerMode = try c.decodeIfPresent(VoiceTriggerMode.self, forKey: .voiceTriggerMode) ?? d.voiceTriggerMode
+        self.audioMonitoringMode = try c.decodeIfPresent(AudioMonitoringMode.self, forKey: .audioMonitoringMode) ?? d.audioMonitoringMode
+        self.dryRun = try c.decodeIfPresent(Bool.self, forKey: .dryRun) ?? d.dryRun
+        self.liveProvider = try c.decodeIfPresent(ProviderEndpointConfig.self, forKey: .liveProvider) ?? d.liveProvider
+        self.workerProvider = try c.decodeIfPresent(ProviderEndpointConfig.self, forKey: .workerProvider) ?? d.workerProvider
+        self.privacy = try c.decodeIfPresent(PrivacyConfig.self, forKey: .privacy) ?? d.privacy
+        self.traceEnabled = try c.decodeIfPresent(Bool.self, forKey: .traceEnabled) ?? d.traceEnabled
+        self.doubleEscIntervalMs = try c.decodeIfPresent(Int.self, forKey: .doubleEscIntervalMs) ?? d.doubleEscIntervalMs
+        self.takeoverMoveThresholdPt = try c.decodeIfPresent(Double.self, forKey: .takeoverMoveThresholdPt) ?? d.takeoverMoveThresholdPt
+        self.frameDiffThreshold = try c.decodeIfPresent(Double.self, forKey: .frameDiffThreshold) ?? d.frameDiffThreshold
+        self.idleHeartbeatSeconds = try c.decodeIfPresent(Double.self, forKey: .idleHeartbeatSeconds) ?? d.idleHeartbeatSeconds
     }
 }
 

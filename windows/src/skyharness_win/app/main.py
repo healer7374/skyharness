@@ -8,7 +8,15 @@ from pathlib import Path
 
 from ..core.config import ProviderKind
 from ..core.geometry import NormalizedPoint, NormalizedRect
-from ..core.models import AnnotationItem, AnnotationStyle, AudioMonitoringMode, OperatingMode, VoiceTriggerMode
+from ..core.i18n import AppLanguage, VoiceLanguagePreference
+from ..core.models import (
+    AnnotationItem,
+    AnnotationStyle,
+    AudioMonitoringMode,
+    LiveSessionState,
+    OperatingMode,
+    VoiceTriggerMode,
+)
 from ..core.safety import HighRiskCategory
 from ..trace.recorder import TraceLoader, TraceRecorder
 from ..vision.capture import enable_per_monitor_dpi_awareness
@@ -66,16 +74,15 @@ def main() -> None:
         on_emergency_stop=lambda: asyncio.run_coroutine_threadsafe(orch.trigger_emergency_stop("HUD button"), loop),
         on_confirm=lambda approved: loop.call_soon_threadsafe(orch.resolve_confirmation, approved),
     )
+    hud.set_language(orch.resolved_language)
 
     bridge.show_annotation_signal.connect(canvas.show_annotation)
     bridge.clear_annotations_signal.connect(canvas.clear_all)
     bridge.hud_signal.connect(hud.update_state)
     bridge.overlay_geometry_signal.connect(canvas.attach_to_geometry)
 
-    # Main Control Center Window
     window = QtWidgets.QMainWindow()
-    window.setWindowTitle("SkyHarness for Windows — Control Center")
-    window.resize(840, 620)
+    window.resize(880, 640)
 
     tabs = QtWidgets.QTabWidget()
     window.setCentralWidget(tabs)
@@ -84,12 +91,27 @@ def main() -> None:
     tab1 = QtWidgets.QWidget()
     t1_layout = QtWidgets.QVBoxLayout(tab1)
 
-    header = QtWidgets.QHBoxLayout()
-    title_lbl = QtWidgets.QLabel("<b>SkyHarness Windows</b> — Ctrl+Space: Live • Right Alt: PTT • Double-Esc: Stop")
-    header.addWidget(title_lbl, 1)
+    header_top = QtWidgets.QHBoxLayout()
+    title_lbl = QtWidgets.QLabel()
+    header_top.addWidget(title_lbl, 1)
 
+    header_lang_combo = QtWidgets.QComboBox()
+    for lang in AppLanguage:
+        header_lang_combo.addItem("", lang)
+    header_top.addWidget(header_lang_combo)
+
+    live_btn = QtWidgets.QPushButton()
+    live_btn.clicked.connect(lambda: asyncio.run_coroutine_threadsafe(orch.toggle_live_session(), loop))
+    header_top.addWidget(live_btn)
+
+    hud_btn = QtWidgets.QPushButton()
+    hud_btn.clicked.connect(lambda: hud.hide() if hud.isVisible() else hud.show_top_center())
+    header_top.addWidget(hud_btn)
+    t1_layout.addLayout(header_top)
+
+    header_controls = QtWidgets.QHBoxLayout()
     mode_combo = QtWidgets.QComboBox()
-    mode_combo.addItems(["Guide (Visual Only)", "Act (Execute)"])
+    mode_combo.addItems(["", ""])
     mode_combo.setCurrentIndex(0 if orch.config.operating_mode == OperatingMode.GUIDE else 1)
     mode_combo.currentIndexChanged.connect(
         lambda idx: (
@@ -97,10 +119,10 @@ def main() -> None:
             orch.save_config(),
         )
     )
-    header.addWidget(mode_combo)
+    header_controls.addWidget(mode_combo)
 
     trig_combo = QtWidgets.QComboBox()
-    trig_combo.addItems(["Toggle Session", "Push-to-Talk"])
+    trig_combo.addItems(["", ""])
     trig_combo.setCurrentIndex(0 if orch.config.voice_trigger_mode == VoiceTriggerMode.TOGGLE_SESSION else 1)
     trig_combo.currentIndexChanged.connect(
         lambda idx: (
@@ -112,38 +134,30 @@ def main() -> None:
             orch.save_config(),
         )
     )
-    header.addWidget(trig_combo)
+    header_controls.addWidget(trig_combo)
 
     audio_combo = QtWidgets.QComboBox()
-    audio_combo.addItems(["Speaker (Echo Gate)", "Headset (Full Duplex)"])
+    audio_combo.addItems(["", ""])
     audio_combo.setCurrentIndex(0 if orch.config.audio_monitoring_mode == AudioMonitoringMode.SPEAKER else 1)
     audio_combo.currentIndexChanged.connect(
         lambda idx: orch.set_audio_monitoring_mode(
             AudioMonitoringMode.SPEAKER if idx == 0 else AudioMonitoringMode.HEADSET
         )
     )
-    header.addWidget(audio_combo)
+    header_controls.addWidget(audio_combo)
 
-    dry_check = QtWidgets.QCheckBox("Dry-Run")
+    dry_check = QtWidgets.QCheckBox()
     dry_check.setChecked(orch.config.dry_run)
     dry_check.toggled.connect(lambda v: (setattr(orch.config, "dry_run", v), orch.save_config()))
-    header.addWidget(dry_check)
-
-    live_btn = QtWidgets.QPushButton("Start / Stop Live")
-    live_btn.clicked.connect(lambda: asyncio.run_coroutine_threadsafe(orch.toggle_live_session(), loop))
-    header.addWidget(live_btn)
-
-    hud_btn = QtWidgets.QPushButton("Show HUD")
-    hud_btn.clicked.connect(lambda: hud.hide() if hud.isVisible() else hud.show_top_center())
-    header.addWidget(hud_btn)
-    t1_layout.addLayout(header)
+    header_controls.addWidget(dry_check)
+    header_controls.addStretch(1)
+    t1_layout.addLayout(header_controls)
 
     # Worker dispatch bar
     worker_row = QtWidgets.QHBoxLayout()
     goal_input = QtWidgets.QLineEdit()
-    goal_input.setPlaceholderText("Enter a multi-step desktop goal to test the async background Worker...")
     worker_row.addWidget(goal_input, 1)
-    dispatch_btn = QtWidgets.QPushButton("Dispatch Worker")
+    dispatch_btn = QtWidgets.QPushButton()
 
     def _dispatch_goal() -> None:
         goal = goal_input.text().strip()
@@ -157,14 +171,14 @@ def main() -> None:
 
     # Diagnostics
     diag_row = QtWidgets.QHBoxLayout()
-    btn_overlay = QtWidgets.QPushButton("1. Overlay Highlight Demo")
+    btn_overlay = QtWidgets.QPushButton()
     btn_overlay.clicked.connect(
         lambda: (
             canvas.show_annotation(
                 AnnotationItem(
                     rect=NormalizedRect(360, 260, 280, 140),
                     style=AnnotationStyle.HIGHLIGHT,
-                    label="SkyHarness Win32 Click-Through Highlight",
+                    label=orch.t("diag_overlay_label"),
                     ttl_seconds=4.5,
                 )
             ),
@@ -172,7 +186,7 @@ def main() -> None:
                 AnnotationItem(
                     rect=NormalizedRect(480, 310, 40, 40),
                     style=AnnotationStyle.ARROW,
-                    label="Guide Pointer",
+                    label=orch.t("diag_arrow_label"),
                     color_hex="#34D399",
                     from_point=NormalizedPoint(240, 180),
                     ttl_seconds=4.5,
@@ -182,15 +196,15 @@ def main() -> None:
     )
     diag_row.addWidget(btn_overlay)
 
-    btn_capture = QtWidgets.QPushButton("2. Privacy Screen Capture")
+    btn_capture = QtWidgets.QPushButton()
     btn_capture.clicked.connect(lambda: asyncio.run_coroutine_threadsafe(orch.run_screen_capture_demo(), loop))
     diag_row.addWidget(btn_capture)
 
-    btn_uia = QtWidgets.QPushButton("3. Inspect UIA Tree")
+    btn_uia = QtWidgets.QPushButton()
     btn_uia.clicked.connect(lambda: asyncio.run_coroutine_threadsafe(orch.run_uia_demo(), loop))
     diag_row.addWidget(btn_uia)
 
-    btn_gate = QtWidgets.QPushButton("4. High-Risk Gate Demo")
+    btn_gate = QtWidgets.QPushButton()
     btn_gate.clicked.connect(
         lambda: (
             hud.show_top_center(),
@@ -208,10 +222,21 @@ def main() -> None:
     diag_row.addWidget(btn_gate)
     t1_layout.addLayout(diag_row)
 
-    cap_label = QtWidgets.QLabel("Last Capture: Not captured yet")
-    uia_label = QtWidgets.QLabel("Last UIA Tree: Not inspected yet")
-    bridge.capture_summary_signal.connect(lambda s: cap_label.setText(f"Last Capture: {s}"))
-    bridge.uia_summary_signal.connect(lambda s: uia_label.setText(f"Last UIA Tree: {s}"))
+    cap_label = QtWidgets.QLabel()
+    uia_label = QtWidgets.QLabel()
+    has_cap = [False]
+    has_uia = [False]
+
+    def _on_cap(s: str) -> None:
+        has_cap[0] = True
+        cap_label.setText(s)
+
+    def _on_uia(s: str) -> None:
+        has_uia[0] = True
+        uia_label.setText(s)
+
+    bridge.capture_summary_signal.connect(_on_cap)
+    bridge.uia_summary_signal.connect(_on_uia)
     t1_layout.addWidget(cap_label)
     t1_layout.addWidget(uia_label)
 
@@ -219,29 +244,47 @@ def main() -> None:
     log_view.setReadOnly(True)
     bridge.log_signal.connect(lambda msg: log_view.appendPlainText(f"[{datetime.now().strftime('%H:%M:%S')}] {msg}"))
     t1_layout.addWidget(log_view, 1)
-    tabs.addTab(tab1, "Live & Control")
+    tabs.addTab(tab1, "")
 
     # --- Tab 2: Models & Keys ---
     tab2 = QtWidgets.QWidget()
     form = QtWidgets.QFormLayout(tab2)
 
+    lbl_ui_lang = QtWidgets.QLabel()
+    settings_lang_combo = QtWidgets.QComboBox()
+    for lang in AppLanguage:
+        settings_lang_combo.addItem("", lang)
+    form.addRow(lbl_ui_lang, settings_lang_combo)
+
+    lbl_voice_lang = QtWidgets.QLabel()
+    voice_lang_combo = QtWidgets.QComboBox()
+    for pref in VoiceLanguagePreference:
+        voice_lang_combo.addItem("", pref)
+    voice_lang_combo.currentIndexChanged.connect(
+        lambda idx: orch.set_voice_language_preference(voice_lang_combo.itemData(idx))
+    )
+    form.addRow(lbl_voice_lang, voice_lang_combo)
+
+    lbl_live_model = QtWidgets.QLabel()
     live_model_edit = QtWidgets.QLineEdit(orch.config.live_provider.model)
     live_model_edit.textChanged.connect(lambda v: (setattr(orch.config.live_provider, "model", v.strip()), orch.save_config()))
-    form.addRow("Gemini Live Model:", live_model_edit)
+    form.addRow(lbl_live_model, live_model_edit)
 
+    lbl_live_url = QtWidgets.QLabel()
     live_url_edit = QtWidgets.QLineEdit(orch.config.live_provider.base_url or "")
-    live_url_edit.setPlaceholderText("Optional custom Base URL")
     live_url_edit.textChanged.connect(lambda v: (setattr(orch.config.live_provider, "base_url", v.strip() or None), orch.save_config()))
-    form.addRow("Gemini Live Base URL:", live_url_edit)
+    form.addRow(lbl_live_url, live_url_edit)
 
+    lbl_worker_provider = QtWidgets.QLabel()
     worker_provider_combo = QtWidgets.QComboBox()
     for i, p in enumerate(ProviderKind):
         worker_provider_combo.addItem(p.display_name, p)
         if p == orch.config.worker_provider.kind:
             worker_provider_combo.setCurrentIndex(i)
+    lbl_worker_model = QtWidgets.QLabel()
     worker_model_edit = QtWidgets.QLineEdit(orch.config.worker_provider.model)
+    lbl_worker_url = QtWidgets.QLabel()
     worker_url_edit = QtWidgets.QLineEdit(orch.config.worker_provider.base_url or "")
-    worker_url_edit.setPlaceholderText("Optional custom Base URL (OpenRouter / Ollama / Gateway)")
 
     def _on_worker_provider(idx: int) -> None:
         kind: ProviderKind = worker_provider_combo.itemData(idx)
@@ -257,47 +300,47 @@ def main() -> None:
     worker_provider_combo.currentIndexChanged.connect(_on_worker_provider)
     worker_model_edit.textChanged.connect(lambda v: (setattr(orch.config.worker_provider, "model", v.strip()), orch.save_config()))
     worker_url_edit.textChanged.connect(lambda v: (setattr(orch.config.worker_provider, "base_url", v.strip() or None), orch.save_config()))
-    form.addRow("Worker Provider:", worker_provider_combo)
-    form.addRow("Worker Model ID:", worker_model_edit)
-    form.addRow("Worker Base URL:", worker_url_edit)
+    form.addRow(lbl_worker_provider, worker_provider_combo)
+    form.addRow(lbl_worker_model, worker_model_edit)
+    form.addRow(lbl_worker_url, worker_url_edit)
 
+    lbl_diff = QtWidgets.QLabel()
     diff_spin = QtWidgets.QSpinBox()
     diff_spin.setRange(1, 30)
     diff_spin.setValue(int(orch.config.frame_diff_threshold))
     diff_spin.valueChanged.connect(lambda v: (setattr(orch.config, "frame_diff_threshold", float(v)), orch.save_config()))
-    form.addRow("Frame Diff Threshold (MAD):", diff_spin)
+    form.addRow(lbl_diff, diff_spin)
 
+    lbl_hb = QtWidgets.QLabel()
     heartbeat_spin = QtWidgets.QSpinBox()
     heartbeat_spin.setRange(2, 15)
     heartbeat_spin.setSuffix(" s")
     heartbeat_spin.setValue(int(orch.config.idle_heartbeat_seconds))
     heartbeat_spin.valueChanged.connect(lambda v: (setattr(orch.config, "idle_heartbeat_seconds", float(v)), orch.save_config()))
-    form.addRow("Static Idle Heartbeat:", heartbeat_spin)
+    form.addRow(lbl_hb, heartbeat_spin)
 
-    reset_btn = QtWidgets.QPushButton("Reset All Settings to Defaults")
-    reset_btn.clicked.connect(orch.reset_config)
-    form.addRow("", reset_btn)
-
+    key_inputs: list[tuple[ProviderKind, QtWidgets.QLineEdit, QtWidgets.QPushButton]] = []
     for provider in ProviderKind:
         row = QtWidgets.QHBoxLayout()
         inp = QtWidgets.QLineEdit()
         inp.setEchoMode(QtWidgets.QLineEdit.EchoMode.Password)
-        configured = orch.credentials.api_key(provider) is not None
-        inp.setPlaceholderText("Configured (Credential Manager / Env)" if configured else f"Paste {provider.env_var}...")
-        save_btn = QtWidgets.QPushButton("Save")
+        save_btn = QtWidgets.QPushButton()
         save_btn.clicked.connect(lambda _=False, p=provider, e=inp: (orch.save_api_key(p, e.text()), e.clear()))
         row.addWidget(inp, 1)
         row.addWidget(save_btn)
         form.addRow(f"{provider.display_name} Key:", row)
+        key_inputs.append((provider, inp, save_btn))
 
-    tabs.addTab(tab2, "Models & Keys")
+    reset_btn = QtWidgets.QPushButton()
+    form.addRow("", reset_btn)
+    tabs.addTab(tab2, "")
 
     # --- Tab 3: Trace Inspector ---
     tab3 = QtWidgets.QWidget()
     t3_layout = QtWidgets.QHBoxLayout(tab3)
     session_list = QtWidgets.QListWidget()
     event_list = QtWidgets.QListWidget()
-    preview_label = QtWidgets.QLabel("Select an event with a snapshot to preview")
+    preview_label = QtWidgets.QLabel()
     preview_label.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
 
     right_col = QtWidgets.QVBoxLayout()
@@ -332,7 +375,7 @@ def main() -> None:
         ev = loaded_events[row]
         snap = getattr(ev, "snapshot_file_name", None)
         if not snap:
-            preview_label.setText("No snapshot attached to this event.")
+            preview_label.setText(orch.t("trace_preview_empty"))
             return
         path = current_session_dir[0] / snap
         if path.suffix.lower() == ".jpg" and path.exists():
@@ -345,19 +388,117 @@ def main() -> None:
     event_list.currentRowChanged.connect(_on_select_event)
     bridge.traces_changed_signal.connect(_reload_sessions)
     _reload_sessions()
-    tabs.addTab(tab3, "Trace Inspector")
+    tabs.addTab(tab3, "")
 
     # System Tray Icon
     tray = QtWidgets.QSystemTrayIcon(app.style().standardIcon(QtWidgets.QStyle.StandardPixmap.SP_ComputerIcon), app)
     tray_menu = QtWidgets.QMenu()
-    tray_menu.addAction("Open Control Center", window.showNormal)
-    tray_menu.addAction("Start / Stop Live (Ctrl+Space)", lambda: asyncio.run_coroutine_threadsafe(orch.toggle_live_session(), loop))
-    tray_menu.addAction("Emergency Stop (Double-Esc)", lambda: asyncio.run_coroutine_threadsafe(orch.trigger_emergency_stop("System Tray"), loop))
+    act_open = tray_menu.addAction("", window.showNormal)
+    act_live = tray_menu.addAction("", lambda: asyncio.run_coroutine_threadsafe(orch.toggle_live_session(), loop))
+    act_stop = tray_menu.addAction("", lambda: asyncio.run_coroutine_threadsafe(orch.trigger_emergency_stop("System Tray"), loop))
     tray_menu.addSeparator()
-    tray_menu.addAction("Quit", app.quit)
+    act_quit = tray_menu.addAction("", app.quit)
     tray.setContextMenu(tray_menu)
     tray.show()
 
+    syncing_lang = [False]
+
+    def retranslate_ui() -> None:
+        syncing_lang[0] = True
+        try:
+            t = orch.t
+            hud.set_language(orch.resolved_language)
+            if not orch.is_live_active:
+                hud.update_state(LiveSessionState.IDLE, orch.config.operating_mode, orch.config.dry_run, t("hud_ready"))
+
+            window.setWindowTitle(t("window_title"))
+            tabs.setTabText(0, t("tab_live"))
+            tabs.setTabText(1, t("tab_models"))
+            tabs.setTabText(2, t("tab_trace"))
+
+            title_lbl.setText(t("header_hint"))
+            live_btn.setText(t("btn_live"))
+            hud_btn.setText(t("btn_hud"))
+
+            mode_combo.setItemText(0, t("mode_guide_full"))
+            mode_combo.setItemText(1, t("mode_act_full"))
+            trig_combo.setItemText(0, t("trigger_toggle"))
+            trig_combo.setItemText(1, t("trigger_ptt"))
+            audio_combo.setItemText(0, t("audio_speaker"))
+            audio_combo.setItemText(1, t("audio_headset"))
+            dry_check.setText(t("dry_run"))
+
+            goal_input.setPlaceholderText(t("worker_placeholder"))
+            dispatch_btn.setText(t("btn_dispatch"))
+            btn_overlay.setText(t("diag_overlay"))
+            btn_capture.setText(t("diag_capture"))
+            btn_uia.setText(t("diag_uia"))
+            btn_gate.setText(t("diag_gate"))
+            if not has_cap[0]:
+                cap_label.setText(t("last_capture_empty"))
+            if not has_uia[0]:
+                uia_label.setText(t("last_uia_empty"))
+
+            lang_labels = {
+                AppLanguage.SYSTEM: t("lang_system"),
+                AppLanguage.ZH_HANS: t("lang_zh"),
+                AppLanguage.EN: t("lang_en"),
+            }
+            for combo in (header_lang_combo, settings_lang_combo):
+                for idx in range(combo.count()):
+                    lang_item: AppLanguage = combo.itemData(idx)
+                    combo.setItemText(idx, lang_labels[lang_item])
+                    if lang_item == orch.config.app_language:
+                        combo.setCurrentIndex(idx)
+
+            voice_labels = {
+                VoiceLanguagePreference.FOLLOW_UI: t("voice_follow_ui"),
+                VoiceLanguagePreference.AUTO_DETECT: t("voice_auto"),
+                VoiceLanguagePreference.ZH_HANS: t("voice_zh"),
+                VoiceLanguagePreference.EN: t("voice_en"),
+            }
+            for idx in range(voice_lang_combo.count()):
+                pref_item: VoiceLanguagePreference = voice_lang_combo.itemData(idx)
+                voice_lang_combo.setItemText(idx, voice_labels[pref_item])
+                if pref_item == orch.config.voice_language_preference:
+                    voice_lang_combo.setCurrentIndex(idx)
+
+            lbl_ui_lang.setText(t("lbl_ui_lang"))
+            lbl_voice_lang.setText(t("lbl_voice_lang"))
+            lbl_live_model.setText(t("lbl_live_model"))
+            lbl_live_url.setText(t("lbl_live_url"))
+            lbl_worker_provider.setText(t("lbl_worker_provider"))
+            lbl_worker_model.setText(t("lbl_worker_model"))
+            lbl_worker_url.setText(t("lbl_worker_url"))
+            lbl_diff.setText(t("lbl_diff_threshold"))
+            lbl_hb.setText(t("lbl_heartbeat"))
+            reset_btn.setText(t("btn_reset"))
+
+            for p, inp, btn in key_inputs:
+                configured = orch.credentials.api_key(p) is not None
+                inp.setPlaceholderText(t("key_configured") if configured else f"Paste {p.env_var}...")
+                btn.setText(t("btn_save"))
+
+            preview_label.setText(t("trace_preview_empty"))
+            act_open.setText(t("tray_open"))
+            act_live.setText(t("tray_live"))
+            act_stop.setText(t("tray_stop"))
+            act_quit.setText(t("tray_quit"))
+        finally:
+            syncing_lang[0] = False
+
+    def _on_lang_selected(combo: QtWidgets.QComboBox, idx: int) -> None:
+        if syncing_lang[0] or idx < 0:
+            return
+        lang_item: AppLanguage = combo.itemData(idx)
+        orch.set_app_language(lang_item)
+        retranslate_ui()
+
+    header_lang_combo.currentIndexChanged.connect(lambda idx: _on_lang_selected(header_lang_combo, idx))
+    settings_lang_combo.currentIndexChanged.connect(lambda idx: _on_lang_selected(settings_lang_combo, idx))
+    reset_btn.clicked.connect(lambda: (orch.reset_config(), retranslate_ui()))
+
+    retranslate_ui()
     orch.start_monitors()
     window.show()
     exit_code = app.exec()

@@ -10,6 +10,7 @@ from typing import Any, Protocol
 
 import keyring
 
+from .i18n import AppLanguage, L10n, ResolvedLanguage, VoiceLanguagePreference
 from .models import AudioMonitoringMode, OperatingMode, VoiceTriggerMode
 
 
@@ -60,6 +61,8 @@ class PrivacyConfig:
 
 @dataclass
 class SkyConfig:
+    app_language: AppLanguage = AppLanguage.SYSTEM
+    voice_language_preference: VoiceLanguagePreference = VoiceLanguagePreference.FOLLOW_UI
     operating_mode: OperatingMode = OperatingMode.GUIDE
     voice_trigger_mode: VoiceTriggerMode = VoiceTriggerMode.TOGGLE_SESSION
     audio_monitoring_mode: AudioMonitoringMode = AudioMonitoringMode.SPEAKER
@@ -87,6 +90,8 @@ class SkyConfig:
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "appLanguage": self.app_language.value,
+            "voiceLanguagePreference": self.voice_language_preference.value,
             "operatingMode": self.operating_mode.value,
             "voiceTriggerMode": self.voice_trigger_mode.value,
             "audioMonitoringMode": self.audio_monitoring_mode.value,
@@ -115,6 +120,16 @@ class SkyConfig:
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> SkyConfig:
         defaults = cls()
+        try:
+            app_lang = AppLanguage(raw.get("appLanguage", defaults.app_language.value))
+        except ValueError:
+            app_lang = defaults.app_language
+        try:
+            voice_pref = VoiceLanguagePreference(
+                raw.get("voiceLanguagePreference", defaults.voice_language_preference.value)
+            )
+        except ValueError:
+            voice_pref = defaults.voice_language_preference
         try:
             op_mode = OperatingMode(raw.get("operatingMode", defaults.operating_mode.value))
         except ValueError:
@@ -147,6 +162,8 @@ class SkyConfig:
             monitor_index=int(priv_raw.get("monitorIndex", defaults.privacy.monitor_index)),
         )
         return cls(
+            app_language=app_lang,
+            voice_language_preference=voice_pref,
             operating_mode=op_mode,
             voice_trigger_mode=trig,
             audio_monitoring_mode=audio_mode,

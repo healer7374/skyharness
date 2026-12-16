@@ -21,12 +21,47 @@ public final class SkyAppController: ObservableObject {
     @Published public var humanTakeoverActive = false
     @Published public var hudVisible = false
     @Published public var statusLog: [String] = []
-    @Published public var lastCaptureSummary: String = "Not captured yet"
-    @Published public var lastAXSummary: String = "Not inspected yet"
+    @Published public var lastCaptureSummary: String = ""
+    @Published public var lastAXSummary: String = ""
     @Published public var traceSessionPath: String = ""
     @Published public var traceSessions: [TraceSessionSummary] = []
     @Published public var selectedTraceEvents: [TraceEvent] = []
     @Published public var selectedTraceDirectory: URL?
+
+    public var resolvedLanguage: ResolvedLanguage {
+        config.appLanguage.resolved()
+    }
+
+    public func t(_ key: L10n.Key) -> String {
+        L10n.text(key, language: resolvedLanguage)
+    }
+
+    public func setAppLanguage(_ lang: AppLanguage) {
+        config.appLanguage = lang
+        let resolved = lang.resolved()
+        hudController.viewModel.language = resolved
+        if !isLiveSessionActive && !emergencyStopped && !humanTakeoverActive {
+            hudController.viewModel.subtitle = L10n.text(.hudReady, language: resolved)
+        }
+        appendLog(resolved == .zhHans ? "界面语言已切换为 \(t(languageKey(lang)))" : "Interface language -> \(lang.rawValue)")
+    }
+
+    public func languageKey(_ lang: AppLanguage) -> L10n.Key {
+        switch lang {
+        case .system: return .langSystem
+        case .zhHans: return .langZhHans
+        case .en: return .langEn
+        }
+    }
+
+    public func voiceLanguageKey(_ pref: VoiceLanguagePreference) -> L10n.Key {
+        switch pref {
+        case .followUI: return .voiceLangFollowUI
+        case .autoDetect: return .voiceLangAutoDetect
+        case .zhHans: return .voiceLangZhHans
+        case .en: return .voiceLangEn
+        }
+    }
 
     public let hudController = FloatingHUDController()
     public let overlayController = AnnotationOverlayController()
@@ -96,9 +131,11 @@ public final class SkyAppController: ObservableObject {
     public func resetConfiguration() {
         try? configStore.reset()
         config = SkyConfiguration()
+        hudController.viewModel.language = resolvedLanguage
         hudController.viewModel.operatingMode = config.operatingMode
         hudController.viewModel.dryRun = config.dryRun
-        appendLog("Configuration reset to defaults.")
+        hudController.viewModel.subtitle = t(.hudReady)
+        appendLog(resolvedLanguage == .zhHans ? "已恢复全部默认设置。" : "Configuration reset to defaults.")
     }
 
     private func configureCallbacks() {
@@ -117,6 +154,8 @@ public final class SkyAppController: ObservableObject {
         }
 
         let vm = hudController.viewModel
+        vm.language = resolvedLanguage
+        vm.subtitle = t(.hudReady)
         vm.operatingMode = config.operatingMode
         vm.dryRun = config.dryRun
         vm.onToggleMode = { [weak self] in
@@ -141,8 +180,8 @@ public final class SkyAppController: ObservableObject {
                 if self.hudController.viewModel.sessionState == .speaking {
                     self.hudController.viewModel.sessionState = .listening
                     self.hudController.viewModel.subtitle = self.config.voiceTriggerMode == .pushToTalk
-                        ? "Hold Right Option to speak"
-                        : "Listening..."
+                        ? self.t(.hudListeningPTT)
+                        : self.t(.hudListening)
                 }
             }
         }
@@ -192,14 +231,19 @@ public final class SkyAppController: ObservableObject {
         )
         self.liveClient = client
         self.isLiveSessionActive = true
+        hudController.viewModel.language = resolvedLanguage
         hudController.viewModel.sessionState = .connecting
-        hudController.viewModel.subtitle = "Connecting to Gemini Live..."
+        hudController.viewModel.subtitle = t(.hudConnecting)
         appendLog("Connecting to Gemini Live (\(config.liveProvider.model))...")
 
         liveEventTask = Task { [weak self] in
             guard let self else { return }
             do {
-                let instruction = GeminiLiveClient.defaultSystemInstruction(mode: self.config.operatingMode)
+                let instruction = GeminiLiveClient.defaultSystemInstruction(
+                    mode: self.config.operatingMode,
+                    uiLanguage: self.resolvedLanguage,
+                    voicePreference: self.config.voiceLanguagePreference
+                )
                 try await client.connect(systemInstruction: instruction)
 
                 let initiallyMuted = self.config.voiceTriggerMode == .pushToTalk
@@ -212,8 +256,8 @@ public final class SkyAppController: ObservableObject {
                 self.startVideoStream(to: client)
                 self.hudController.viewModel.sessionState = .listening
                 self.hudController.viewModel.subtitle = initiallyMuted
-                    ? "Connected — Hold Right Option to speak"
-                    : "Listening — speak anytime (barge-in enabled)"
+                    ? self.t(.hudListeningPTT)
+                    : self.t(.hudListening)
                 self.appendLog("Gemini Live connected + hardware AEC mic streaming.")
 
                 for await event in client.events {
@@ -244,7 +288,7 @@ public final class SkyAppController: ObservableObject {
         isLiveSessionActive = false
         if !emergencyStopped && !humanTakeoverActive {
             hudController.viewModel.sessionState = .idle
-            hudController.viewModel.subtitle = "Ready — press ⌃Space to start"
+            hudController.viewModel.subtitle = t(.hudReady)
         }
         appendLog("Live session stopped.")
         recordTrace(kind: .sessionEnded, summary: "Live session stopped")
@@ -288,8 +332,8 @@ public final class SkyAppController: ObservableObject {
         guard isLiveSessionActive, config.voiceTriggerMode == .pushToTalk else { return }
         audioPipeline.setInputMuted(!isPressed)
         hudController.viewModel.subtitle = isPressed
-            ? "Speaking (Push-to-Talk)..."
-            : "Hold Right Option to speak"
+            ? t(.hudSpeakingPTT)
+            : t(.hudListeningPTT)
         if isPressed {
             Task { await frameRefreshSignal.requestImmediateFrame() }
         }
@@ -338,7 +382,7 @@ public final class SkyAppController: ObservableObject {
         case .interrupted:
             audioPipeline.flushPlayback()
             hudController.viewModel.sessionState = .listening
-            hudController.viewModel.subtitle = "Interrupted — listening..."
+            hudController.viewModel.subtitle = t(.hudInterrupted)
             await frameRefreshSignal.requestImmediateFrame()
             appendLog("Voice barge-in detected; flushed audio playback.")
 
@@ -759,7 +803,7 @@ public final class SkyAppController: ObservableObject {
         emergencyStopped = false
         humanTakeoverActive = false
         hudController.viewModel.sessionState = isLiveSessionActive ? .listening : .idle
-        hudController.viewModel.subtitle = "Ready — safety locks cleared"
+        hudController.viewModel.subtitle = t(.hudClearLocksReady)
         appendLog("Cleared emergency stop / takeover locks.")
     }
 
@@ -770,7 +814,7 @@ public final class SkyAppController: ObservableObject {
         overlayController.clearAll()
         hudController.viewModel.pendingConfirmation = nil
         hudController.viewModel.sessionState = .emergencyStopped
-        hudController.viewModel.subtitle = "STOPPED (\(source))"
+        hudController.viewModel.subtitle = "\(t(.hudStoppedPrefix)) (\(source))"
         appendLog("EMERGENCY STOP triggered by \(source)")
         recordTrace(kind: .emergencyStop, summary: "Triggered by \(source)")
     }
@@ -779,7 +823,7 @@ public final class SkyAppController: ObservableObject {
         humanTakeoverActive = true
         cancelWorkerTask()
         hudController.viewModel.sessionState = .pausedByTakeover
-        hudController.viewModel.subtitle = "Paused — human moved mouse"
+        hudController.viewModel.subtitle = t(.hudPausedTakeover)
         appendLog("Human mouse takeover detected; yielded control.")
         recordTrace(kind: .humanTakeover, summary: "Mouse moved by user during execution")
     }
@@ -792,7 +836,7 @@ public final class SkyAppController: ObservableObject {
             AnnotationItem(
                 rect: NormalizedRect(x: 360, y: 260, width: 280, height: 140),
                 style: .highlight,
-                label: "SkyHarness Click-Through Highlight",
+                label: t(.diagOverlayLabel),
                 colorHex: "#38BDF8",
                 ttlSeconds: 4.5
             )
@@ -801,7 +845,7 @@ public final class SkyAppController: ObservableObject {
             AnnotationItem(
                 rect: NormalizedRect(x: 480, y: 310, width: 40, height: 40),
                 style: .arrow(from: NormalizedPoint(x: 240, y: 180)),
-                label: "Guide Pointer",
+                label: t(.diagArrowLabel),
                 colorHex: "#34D399",
                 ttlSeconds: 4.5
             )

@@ -11,6 +11,7 @@ from ..control.uia_inspector import UIAutomationInspector, get_foreground_proces
 from ..control.win32_input import Win32InputExecutor
 from ..core.config import ConfigStore, KeyringCredentialStore, ProviderKind, SkyConfig
 from ..core.geometry import DisplayGeometry, NormalizedPoint, NormalizedRect, ScreenRect
+from ..core.i18n import AppLanguage, L10n, ResolvedLanguage, VoiceLanguagePreference
 from ..core.models import (
     AnnotationItem,
     AnnotationStyle,
@@ -98,6 +99,23 @@ class SkyWindowsOrchestrator:
             self.trace_recorder = TraceRecorder(TraceRecorder.default_base_directory())
             self.trace_recorder.record("sessionStarted", "SkyHarness Windows session started")
 
+    @property
+    def resolved_language(self) -> ResolvedLanguage:
+        return self.config.app_language.resolved()
+
+    def t(self, key: str) -> str:
+        return L10n.text(key, self.resolved_language)
+
+    def set_app_language(self, lang: AppLanguage) -> None:
+        self.config.app_language = lang
+        self.save_config()
+        if not self.is_live_active and not self.emergency_stopped and not self.human_takeover_active:
+            self._update_hud(LiveSessionState.IDLE, self.t("hud_ready"))
+
+    def set_voice_language_preference(self, pref: VoiceLanguagePreference) -> None:
+        self.config.voice_language_preference = pref
+        self.save_config()
+
     def start_monitors(self) -> None:
         started = self.hotkey_monitor.start()
         self.callbacks.on_log(
@@ -123,14 +141,18 @@ class SkyWindowsOrchestrator:
         self.emergency_stopped = False
         self.human_takeover_active = False
         self.is_live_active = True
-        self._update_hud(LiveSessionState.CONNECTING, "Connecting to Gemini Live...")
+        self._update_hud(LiveSessionState.CONNECTING, self.t("hud_connecting"))
 
         client = GeminiLiveClient(endpoint=self.config.live_provider, credential_store=self.credentials)
         self._live_client = client
 
         async def _run() -> None:
             try:
-                instruction = GeminiLiveClient.default_system_instruction(self.config.operating_mode)
+                instruction = GeminiLiveClient.default_system_instruction(
+                    self.config.operating_mode,
+                    ui_language=self.resolved_language,
+                    voice_preference=self.config.voice_language_preference,
+                )
                 await client.connect(instruction)
 
                 initially_muted = self.config.voice_trigger_mode == VoiceTriggerMode.PUSH_TO_TALK
@@ -143,7 +165,7 @@ class SkyWindowsOrchestrator:
                 self._video_task = asyncio.create_task(self._video_loop(client))
                 self._update_hud(
                     LiveSessionState.LISTENING,
-                    "Connected — Hold Right Alt to speak" if initially_muted else "Listening — speak anytime",
+                    self.t("hud_listening_ptt") if initially_muted else self.t("hud_listening"),
                 )
                 self.callbacks.on_log("Gemini Live connected + audio/screen streaming active.")
 
@@ -173,7 +195,7 @@ class SkyWindowsOrchestrator:
             self._live_client = None
         self.is_live_active = False
         if not self.emergency_stopped and not self.human_takeover_active:
-            self._update_hud(LiveSessionState.IDLE, "Ready — press Ctrl+Space to start")
+            self._update_hud(LiveSessionState.IDLE, self.t("hud_ready"))
         if self.trace_recorder:
             self.trace_recorder.record("sessionEnded", "Live session stopped")
             self.callbacks.on_traces_changed()
@@ -199,9 +221,9 @@ class SkyWindowsOrchestrator:
     def _on_audio_playback_idle(self) -> None:
         if self.is_live_active and self._state == LiveSessionState.SPEAKING:
             subtitle = (
-                "Hold Right Alt to speak"
+                self.t("hud_listening_ptt")
                 if self.config.voice_trigger_mode == VoiceTriggerMode.PUSH_TO_TALK
-                else "Listening..."
+                else self.t("hud_listening")
             )
             self._update_hud(LiveSessionState.LISTENING, subtitle)
 
@@ -229,7 +251,7 @@ class SkyWindowsOrchestrator:
             await self.frame_refresh_signal.request_immediate_frame()
         self._update_hud(
             LiveSessionState.LISTENING,
-            "Speaking (Push-to-Talk)..." if pressed else "Hold Right Alt to speak",
+            self.t("hud_speaking_ptt") if pressed else self.t("hud_listening_ptt"),
         )
         if self._live_client:
             await self._live_client.send_activity_signal(active=pressed)
@@ -261,7 +283,7 @@ class SkyWindowsOrchestrator:
                 self.trace_recorder.record("transcript", f"AI: {event.text}")
         elif event.kind == "interrupted":
             self.audio.flush_playback()
-            self._update_hud(LiveSessionState.LISTENING, "Interrupted — listening...")
+            self._update_hud(LiveSessionState.LISTENING, self.t("hud_interrupted"))
             await self.frame_refresh_signal.request_immediate_frame()
             self.callbacks.on_log("Voice barge-in detected; flushed audio playback.")
         elif event.kind == "toolCallRequested" and event.tool_call:
@@ -484,7 +506,7 @@ class SkyWindowsOrchestrator:
         self.audio.flush_playback()
         await self.cancel_worker_task()
         self.callbacks.on_clear_annotations()
-        self._update_hud(LiveSessionState.EMERGENCY_STOPPED, f"STOPPED ({source})")
+        self._update_hud(LiveSessionState.EMERGENCY_STOPPED, f"{self.t('hud_stopped')} ({source})")
         self.callbacks.on_log(f"EMERGENCY STOP triggered by {source}")
         if self.trace_recorder:
             self.trace_recorder.record("emergencyStop", f"Triggered by {source}")
@@ -492,7 +514,7 @@ class SkyWindowsOrchestrator:
     async def trigger_human_takeover(self) -> None:
         self.human_takeover_active = True
         await self.cancel_worker_task()
-        self._update_hud(LiveSessionState.PAUSED_BY_TAKEOVER, "Paused — human moved mouse")
+        self._update_hud(LiveSessionState.PAUSED_BY_TAKEOVER, self.t("hud_paused_takeover"))
         self.callbacks.on_log("Human mouse takeover detected; yielded control.")
         if self.trace_recorder:
             self.trace_recorder.record("humanTakeover", "Mouse moved by user during execution")

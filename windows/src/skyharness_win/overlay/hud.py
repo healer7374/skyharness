@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
+from ..core.i18n import AppLanguage, L10n, ResolvedLanguage
 from ..core.models import LiveSessionState, OperatingMode
 from .canvas import exclude_hwnd_from_capture
 
@@ -25,6 +26,7 @@ def _build_hud_class():  # type: ignore[no-untyped-def]
             self._on_toggle_mode = on_toggle_mode
             self._on_emergency_stop = on_emergency_stop
             self._on_confirm = on_confirm
+            self._language = AppLanguage.SYSTEM.resolved()
             self._drag_offset: QtCore.QPoint | None = None
 
             self.setWindowFlags(
@@ -109,6 +111,12 @@ def _build_hud_class():  # type: ignore[no-untyped-def]
             self.show()
             exclude_hwnd_from_capture(int(self.winId()))
 
+        def set_language(self, language: ResolvedLanguage) -> None:
+            self._language = language
+            self._confirm_btn.setText(L10n.text("hud_confirm", language))
+            self._deny_btn.setText(L10n.text("hud_cancel", language))
+            self._stop_btn.setText(L10n.text("hud_stop", language))
+
         def update_state(
             self,
             state: LiveSessionState,
@@ -129,11 +137,19 @@ def _build_hud_class():  # type: ignore[no-untyped-def]
                 LiveSessionState.PAUSED_BY_TAKEOVER: "#EF4444",
                 LiveSessionState.EMERGENCY_STOPPED: "#EF4444",
             }
+            lang = self._language
             self._dot.setStyleSheet(f"color: {colors.get(state, '#9CA3AF')}; font-size: 14px;")
-            mode_label = "Guide" if mode == OperatingMode.GUIDE else ("Act (Dry)" if dry_run else "Act")
+            mode_label = (
+                L10n.text("mode_guide", lang)
+                if mode == OperatingMode.GUIDE
+                else (L10n.text("mode_act_dry", lang) if dry_run else L10n.text("mode_act", lang))
+            )
             self._mode_btn.setText(mode_label)
             self._subtitle.setText(subtitle)
-            self._live_btn.setText("Mic" if state == LiveSessionState.IDLE else "End")
+            self._live_btn.setText(L10n.text("hud_mic", lang) if state == LiveSessionState.IDLE else L10n.text("hud_end", lang))
+            self._confirm_btn.setText(L10n.text("hud_confirm", lang))
+            self._deny_btn.setText(L10n.text("hud_cancel", lang))
+            self._stop_btn.setText(L10n.text("hud_stop", lang))
 
             self._confirm_btn.setVisible(awaiting_confirmation)
             self._deny_btn.setVisible(awaiting_confirmation)

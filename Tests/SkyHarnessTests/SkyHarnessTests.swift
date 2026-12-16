@@ -520,4 +520,31 @@ struct SkyHarnessTests {
         #expect(handleFound == "resume-xyz-99")
         #expect(goAwaySec == 30.0)
     }
+
+    @Test("AppLanguage resolves system locales, L10n renders zh-Hans/en, and old config JSON decodes cleanly")
+    func localizationAndBackwardCompatibleConfig() throws {
+        #expect(AppLanguage.system.resolved(preferredLanguages: ["zh-Hans-CN", "en-US"]) == .zhHans)
+        #expect(AppLanguage.system.resolved(preferredLanguages: ["en-US"]) == .en)
+        #expect(L10n.text(.modeGuide, language: .zhHans) == "引导模式")
+        #expect(L10n.text(.modeGuide, language: .en) == "Guide")
+
+        let zhPrompt = L10n.languageInstruction(uiLanguage: .zhHans, voicePreference: .followUI)
+        #expect(zhPrompt.contains("Simplified Chinese"))
+
+        let autoPrompt = L10n.languageInstruction(uiLanguage: .zhHans, voicePreference: .autoDetect)
+        #expect(autoPrompt.contains("whichever spoken language"))
+
+        // Verify backward compatibility with pre-i18n config.json lacking appLanguage/voiceLanguagePreference
+        let legacyJSON = """
+        {
+          "operatingMode": "act",
+          "dryRun": true
+        }
+        """
+        let decoded = try JSONDecoder().decode(SkyConfiguration.self, from: Data(legacyJSON.utf8))
+        #expect(decoded.operatingMode == .act)
+        #expect(decoded.dryRun == true)
+        #expect(decoded.appLanguage == .system)
+        #expect(decoded.voiceLanguagePreference == .followUI)
+    }
 }

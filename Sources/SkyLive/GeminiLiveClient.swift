@@ -436,14 +436,20 @@ public actor GeminiLiveClient: RealtimeSessionProvider {
         try await webSocketTask.send(.string(text))
     }
 
-    public static func defaultSystemInstruction(mode: OperatingMode) -> String {
+    public static func defaultSystemInstruction(
+        mode: OperatingMode,
+        uiLanguage: ResolvedLanguage = .en,
+        voicePreference: VoiceLanguagePreference = .followUI
+    ) -> String {
         let modeNote = mode == .guide
             ? "Current mode is GUIDE: NEVER ask to click or type; use highlight_region and draw_arrow to visually guide the user."
             : "Current mode is ACT: use Fast Path atomic tools for single instant actions (click_point, scroll, open_app, type_text, key_combo, highlight_region), and use dispatch_task for complex multi-step workflows."
+        let langNote = L10n.languageInstruction(uiLanguage: uiLanguage, voicePreference: voicePreference)
         return """
         You are SkyHarness, a concise real-time macOS desktop voice assistant seeing the user's live screen.
         All screen coordinates use normalized [0, 1000] where (0,0) is top-left and (1000,1000) is bottom-right.
         \(modeNote)
+        \(langNote)
         When a high-risk action awaits confirmation and the user verbally confirms or cancels, immediately call confirm_pending_action.
         If the user redirects an active background task, call steer_task. Keep spoken responses brief and natural.
         """

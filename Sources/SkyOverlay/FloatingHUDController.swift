@@ -27,7 +27,8 @@ public final class FloatingHUDViewModel: ObservableObject {
     @Published public var sessionState: LiveSessionState = .idle
     @Published public var operatingMode: OperatingMode = .guide
     @Published public var dryRun: Bool = false
-    @Published public var subtitle: String = "Ready — press ⌃Space to start"
+    @Published public var language: ResolvedLanguage = AppLanguage.system.resolved()
+    @Published public var subtitle: String = L10n.text(.hudReady, language: AppLanguage.system.resolved())
     @Published public var pendingConfirmation: PendingConfirmationPrompt?
 
     public var onToggleSession: (@MainActor () -> Void)?
@@ -118,7 +119,11 @@ private struct FloatingHUDView: View {
                 Button {
                     viewModel.onToggleMode?()
                 } label: {
-                    Text(viewModel.operatingMode == .guide ? "Guide" : (viewModel.dryRun ? "Act (Dry)" : "Act"))
+                    let lang = viewModel.language
+                    let label = viewModel.operatingMode == .guide
+                        ? L10n.text(.modeGuide, language: lang)
+                        : (viewModel.dryRun ? L10n.text(.modeActDry, language: lang) : L10n.text(.modeAct, language: lang))
+                    Text(label)
                         .font(.system(size: 11, weight: .semibold, design: .rounded))
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3)
@@ -140,13 +145,13 @@ private struct FloatingHUDView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
 
                 if viewModel.pendingConfirmation != nil {
-                    Button("Confirm") {
+                    Button(L10n.text(.hudConfirmButton, language: viewModel.language)) {
                         viewModel.onApproveConfirmation?()
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
 
-                    Button("Cancel") {
+                    Button(L10n.text(.hudCancelButton, language: viewModel.language)) {
                         viewModel.onDenyConfirmation?()
                     }
                     .buttonStyle(.bordered)
@@ -159,7 +164,7 @@ private struct FloatingHUDView: View {
                             .foregroundStyle(.white)
                     }
                     .buttonStyle(.plain)
-                    .help("Toggle Live Session")
+                    .help(L10n.text(.hudTooltipToggleLive, language: viewModel.language))
 
                     Button {
                         viewModel.onEmergencyStop?()
@@ -168,7 +173,7 @@ private struct FloatingHUDView: View {
                             .foregroundStyle(.red.opacity(0.9))
                     }
                     .buttonStyle(.plain)
-                    .help("Emergency Stop (Double Esc)")
+                    .help(L10n.text(.hudTooltipEmergencyStop, language: viewModel.language))
                 }
             }
             .padding(.horizontal, 14)
