@@ -47,6 +47,8 @@ class GeminiLiveClient:
     """Async Gemini Live Bidi WebSocket client with `sessionResumption` handles, `goAway`
     graceful reconnect, and exponential backoff matching macOS `SkyLive.GeminiLiveClient`."""
 
+    supports_native_vision: bool = True
+
     def __init__(
         self,
         endpoint: ProviderEndpointConfig | None = None,

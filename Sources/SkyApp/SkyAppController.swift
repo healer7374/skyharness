@@ -133,7 +133,7 @@ public final class SkyAppController: ObservableObject {
     private var cancellables: Set<AnyCancellable> = []
 
     private var traceRecorder: TraceRecorder?
-    private var liveClient: GeminiLiveClient?
+    private var liveClient: (any RealtimeSessionProvider)?
     private var liveEventTask: Task<Void, Never>?
     private var audioSendTask: Task<Void, Never>?
     private var audioSendContinuation: AsyncStream<Data>.Continuation?
@@ -307,8 +307,8 @@ public final class SkyAppController: ObservableObject {
         }
         overlayController.attach()
 
-        let client = GeminiLiveClient(
-            endpoint: config.liveProvider,
+        let client = RealtimeSessionFactory.makeProvider(
+            config: config.liveProvider,
             credentialStore: credentialStore
         )
         self.liveClient = client
@@ -316,7 +316,7 @@ public final class SkyAppController: ObservableObject {
         hudController.viewModel.language = resolvedLanguage
         hudController.viewModel.sessionState = .connecting
         hudController.viewModel.subtitle = t(.hudConnecting)
-        appendLog("Connecting to Gemini Live (\(config.liveProvider.model))...")
+        appendLog("Connecting to \(config.liveProvider.kind.displayName) Live (\(config.liveProvider.model))...")
 
         liveEventTask = Task { [weak self] in
             guard let self else { return }
@@ -345,7 +345,9 @@ public final class SkyAppController: ObservableObject {
                     audioContinuation.yield(pcmChunk)
                 }
 
-                self.startVideoStream(to: client)
+                if client.supportsNativeVision {
+                    self.startVideoStream(to: client)
+                }
                 self.activeErrorBanner = nil
                 self.hudController.viewModel.sessionState = .listening
                 self.hudController.viewModel.subtitle = initiallyMuted
@@ -356,10 +358,10 @@ public final class SkyAppController: ObservableObject {
                     : (self.resolvedLanguage == .zhHans ? "自适应软件回声门控" : "Adaptive Echo Gate")
                 self.appendTimeline(
                     .system,
-                    title: self.resolvedLanguage == .zhHans ? "实时语音已连接" : "Gemini Live Connected",
-                    detail: "\(self.config.liveProvider.model) · \(aecLabel)"
+                    title: self.resolvedLanguage == .zhHans ? "实时语音已连接" : "Realtime Voice Connected",
+                    detail: "\(self.config.liveProvider.kind.displayName) · \(self.config.liveProvider.model) · \(aecLabel)"
                 )
-                self.appendLog("Gemini Live connected (\(aecKind.rawValue)).")
+                self.appendLog("\(self.config.liveProvider.kind.displayName) live connected (\(aecKind.rawValue)).")
 
                 for await event in client.events {
                     if Task.isCancelled { break }
@@ -405,7 +407,7 @@ public final class SkyAppController: ObservableObject {
         refreshTraceSessions()
     }
 
-    private func startVideoStream(to client: GeminiLiveClient) {
+    private func startVideoStream(to client: any RealtimeSessionProvider) {
         videoStreamTask?.cancel()
         let scope = config.privacy.captureScope
         let privacy = config.privacy
@@ -454,7 +456,7 @@ public final class SkyAppController: ObservableObject {
         }
     }
 
-    private func handleLiveEvent(_ event: RealtimeSessionEvent, client: GeminiLiveClient) async {
+    private func handleLiveEvent(_ event: RealtimeSessionEvent, client: any RealtimeSessionProvider) async {
         switch event {
         case .connected:
             hudController.viewModel.sessionState = .listening
@@ -463,7 +465,7 @@ public final class SkyAppController: ObservableObject {
         case .reconnecting(let attempt, let delay):
             hudController.viewModel.sessionState = .reconnecting
             hudController.viewModel.subtitle = "Reconnecting (#\(attempt)) in \(Int(delay))s..."
-            appendLog("Gemini Live reconnecting (attempt \(attempt), backoff \(Int(delay))s)...")
+            appendLog("Realtime voice reconnecting (attempt \(attempt), backoff \(Int(delay))s)...")
 
         case .sessionResumptionHandleUpdated:
             appendLog("Updated Gemini Live session resumption handle.")
@@ -481,7 +483,11 @@ public final class SkyAppController: ObservableObject {
             hudController.viewModel.subtitle = "\(resolvedLanguage == .zhHans ? "你" : "You"): \(pendingUserTranscript)"
             await frameRefreshSignal.requestImmediateFrame()
             if isFinal {
+                let finalizedUtterance = pendingUserTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
                 flushTranscriptBuffers(userOnly: true)
+                if !client.supportsNativeVision && !finalizedUtterance.isEmpty {
+                    await routeSpokenIntentToWorker(finalizedUtterance, notifyClient: client)
+                }
             }
 
         case .outputTranscript(let text, let isFinal):
@@ -520,7 +526,28 @@ public final class SkyAppController: ObservableObject {
 
     // MARK: - Fast Path & Slow Path Dispatch (M2 + M3)
 
-    private func handleToolCall(_ call: RealtimeToolCall, client: GeminiLiveClient) async {
+    private func routeSpokenIntentToWorker(_ utterance: String, notifyClient: any RealtimeSessionProvider) async {
+        let intent = DesktopVoiceIntentRouter.route(
+            utterance: utterance,
+            isAwaitingConfirmation: activeConfirmation != nil,
+            isWorkerRunning: isWorkerRunning
+        )
+        switch intent {
+        case .none:
+            break
+        case .confirm(let approved):
+            resolveConfirmation(approved: approved)
+        case .cancelWorker:
+            cancelWorkerTask()
+        case .steerWorker(let note):
+            await workerRunner.steer(note)
+            appendLog("Steered active worker task from voice: \(note)")
+        case .dispatchWorker(let goal):
+            startWorkerTask(goal: goal, notifyClient: notifyClient)
+        }
+    }
+
+    private func handleToolCall(_ call: RealtimeToolCall, client: any RealtimeSessionProvider) async {
         appendLog("Live tool call: \(call.name)")
         do {
             let command = try FastPathToolDispatcher.parse(call)
@@ -672,7 +699,7 @@ public final class SkyAppController: ObservableObject {
 
     // MARK: - Async Background Worker (M3)
 
-    public func startWorkerTask(goal: String, notifyClient: GeminiLiveClient? = nil) {
+    public func startWorkerTask(goal: String, notifyClient: (any RealtimeSessionProvider)? = nil) {
         let trimmed = goal.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
@@ -1115,7 +1142,63 @@ public final class SkyAppController: ObservableObject {
         selectedTraceEvents = (try? TraceLoader.loadEvents(from: directory)) ?? []
     }
 
-    // MARK: - Credentials
+    // MARK: - Credentials & Provider Presets
+
+    public func applyDoubaoFullStackPreset() {
+        config.liveProvider = ProviderEndpointConfig(
+            kind: .doubao,
+            baseURL: ProviderEndpointConfig.defaultDoubaoRealtimeURL,
+            model: DoubaoBinaryProtocol.defaultResourceID,
+            appID: config.liveProvider.appID,
+            speaker: config.liveProvider.speaker ?? ProviderEndpointConfig.defaultDoubaoSpeaker
+        )
+        config.workerProvider = ProviderEndpointConfig(
+            kind: .doubao,
+            baseURL: ProviderEndpointConfig.defaultDoubaoArkBaseURL,
+            model: ProviderEndpointConfig.defaultDoubaoArkModel
+        )
+        appendTimeline(
+            .system,
+            title: resolvedLanguage == .zhHans ? "已切换至豆包全链路（国内直连）" : "Switched to Doubao Full Stack",
+            detail: "Live: volc.speech.dialog · Worker: \(config.workerProvider.model)"
+        )
+    }
+
+    public func applyGeminiFullStackPreset() {
+        config.liveProvider = ProviderEndpointConfig(
+            kind: .gemini,
+            baseURL: nil,
+            model: "gemini-4-live"
+        )
+        config.workerProvider = ProviderEndpointConfig(
+            kind: .gemini,
+            baseURL: nil,
+            model: "gemini-3.5-flash-lite"
+        )
+        appendTimeline(
+            .system,
+            title: resolvedLanguage == .zhHans ? "已切换至 Gemini 全链路（快速版）" : "Switched to Gemini Full Stack",
+            detail: "Live: gemini-4-live · Worker: gemini-3.5-flash-lite"
+        )
+    }
+
+    public func applyHybridPreset() {
+        config.liveProvider = ProviderEndpointConfig(
+            kind: .gemini,
+            baseURL: nil,
+            model: "gemini-4-live"
+        )
+        config.workerProvider = ProviderEndpointConfig(
+            kind: .doubao,
+            baseURL: ProviderEndpointConfig.defaultDoubaoArkBaseURL,
+            model: ProviderEndpointConfig.defaultDoubaoArkModel
+        )
+        appendTimeline(
+            .system,
+            title: resolvedLanguage == .zhHans ? "已切换至 Gemini 语音 + 豆包视觉" : "Switched to Gemini Live + Doubao Vision",
+            detail: "Live: gemini-4-live · Worker: \(config.workerProvider.model)"
+        )
+    }
 
     public func hasAPIKey(for provider: ProviderKind) -> Bool {
         credentialStore.apiKey(for: provider) != nil
@@ -1130,6 +1213,29 @@ public final class SkyAppController: ObservableObject {
             } else {
                 try credentialStore.saveAPIKey(trimmed, for: provider)
                 appendLog("Saved \(provider.displayName) key to Keychain.")
+            }
+            objectWillChange.send()
+        } catch {
+            appendLog("Keychain error: \(error.localizedDescription)")
+        }
+    }
+
+    public func hasDoubaoSpeechToken() -> Bool {
+        credentialStore.secret(
+            forAccount: CredentialAccount.doubaoSpeechAccessToken,
+            envVar: CredentialAccount.doubaoSpeechEnvVar
+        ) != nil
+    }
+
+    public func saveDoubaoSpeechToken(_ token: String) {
+        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        do {
+            if trimmed.isEmpty {
+                try credentialStore.deleteSecret(forAccount: CredentialAccount.doubaoSpeechAccessToken)
+                appendLog("Removed Doubao Speech access token from Keychain.")
+            } else {
+                try credentialStore.saveSecret(trimmed, forAccount: CredentialAccount.doubaoSpeechAccessToken)
+                appendLog("Saved Doubao Speech access token to Keychain.")
             }
             objectWillChange.send()
         } catch {

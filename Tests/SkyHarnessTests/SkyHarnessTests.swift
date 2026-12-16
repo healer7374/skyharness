@@ -613,4 +613,105 @@ struct SkyHarnessTests {
         let raw503 = #"{"error":{"code":503,"message":"This model is currently experiencing high demand.","status":"UNAVAILABLE"}}"#
         #expect(WorkerRetryPolicy.extractReadableErrorMessage(from: raw503) == "This model is currently experiencing high demand.")
     }
+
+    @Test("DoubaoBinaryProtocol encodes/decodes StartConnection, StartSession, PCM audio, gzip JSON, and error frames")
+    func doubaoBinaryProtocolRoundTrip() throws {
+        // 1. StartConnection (connection-level event, no sessionID)
+        let startConn = DoubaoBinaryProtocol.encodeClientFullRequest(event: .startConnection)
+        let decodedConn = DoubaoBinaryProtocol.decodeServerFrame(startConn)
+        #expect(decodedConn?.eventCode == DoubaoEventCode.startConnection.rawValue)
+        #expect(decodedConn?.sessionOrConnectID == nil)
+        #expect(String(data: decodedConn?.payload ?? Data(), encoding: .utf8) == "{}")
+
+        // 2. TaskRequest raw PCM audio frame (session-level)
+        let pcm = Data([0x10, 0x20, 0x30, 0x40])
+        let audioFrame = DoubaoBinaryProtocol.encodeClientAudioRequest(sessionID: "sess-cn-1", pcm16Data: pcm)
+        let decodedAudio = DoubaoBinaryProtocol.decodeServerFrame(audioFrame)
+        #expect(decodedAudio?.messageType == DoubaoBinaryProtocol.msgTypeClientAudio)
+        #expect(decodedAudio?.eventCode == DoubaoEventCode.taskRequest.rawValue)
+        #expect(decodedAudio?.sessionOrConnectID == "sess-cn-1")
+        #expect(decodedAudio?.payload == pcm)
+
+        // 3. Server GZIP-compressed ChatResponse frame (event=550)
+        let jsonBody = Data(#"{"content":"好的，马上打开抖音"}"#.utf8)
+        let gz = try #require(DoubaoBinaryProtocol.gzip(jsonBody))
+        var serverFrame = DoubaoBinaryProtocol.buildHeader(
+            messageType: DoubaoBinaryProtocol.msgTypeServerFull,
+            flags: DoubaoBinaryProtocol.flagWithEvent,
+            serialization: DoubaoBinaryProtocol.serializationJSON,
+            compression: DoubaoBinaryProtocol.compressionGzip
+        )
+        var evBE = DoubaoEventCode.chatResponse.rawValue.bigEndian
+        withUnsafeBytes(of: &evBE) { serverFrame.append(contentsOf: $0) }
+        let sid = Data("sess-cn-1".utf8)
+        var sidLen = UInt32(sid.count).bigEndian
+        withUnsafeBytes(of: &sidLen) { serverFrame.append(contentsOf: $0) }
+        serverFrame.append(sid)
+        var gzLen = UInt32(gz.count).bigEndian
+        withUnsafeBytes(of: &gzLen) { serverFrame.append(contentsOf: $0) }
+        serverFrame.append(gz)
+
+        let decodedServer = try #require(DoubaoBinaryProtocol.decodeServerFrame(serverFrame))
+        #expect(decodedServer.eventCode == DoubaoEventCode.chatResponse.rawValue)
+        #expect(decodedServer.sessionOrConnectID == "sess-cn-1")
+        #expect(decodedServer.payload == jsonBody)
+
+        // 4. Server Error frame (msgType=0xF)
+        var errFrame = DoubaoBinaryProtocol.buildHeader(
+            messageType: DoubaoBinaryProtocol.msgTypeServerError,
+            flags: 0,
+            serialization: DoubaoBinaryProtocol.serializationJSON,
+            compression: DoubaoBinaryProtocol.compressionNone
+        )
+        var codeBE = UInt32(45000010).bigEndian
+        withUnsafeBytes(of: &codeBE) { errFrame.append(contentsOf: $0) }
+        let errBody = Data(#"{"error":"invalid token"}"#.utf8)
+        var errLen = UInt32(errBody.count).bigEndian
+        withUnsafeBytes(of: &errLen) { errFrame.append(contentsOf: $0) }
+        errFrame.append(errBody)
+
+        let decodedErr = try #require(DoubaoBinaryProtocol.decodeServerFrame(errFrame))
+        #expect(decodedErr.messageType == DoubaoBinaryProtocol.msgTypeServerError)
+        #expect(decodedErr.errorCode == 45000010)
+        #expect(decodedErr.payload == errBody)
+    }
+
+    @Test("DesktopVoiceIntentRouter routes confirmations, worker steering/cancel, desktop commands, and casual chat")
+    func desktopVoiceIntentRouting() {
+        #expect(DesktopVoiceIntentRouter.route(utterance: "确认执行", isAwaitingConfirmation: true, isWorkerRunning: true) == .confirm(true))
+        #expect(DesktopVoiceIntentRouter.route(utterance: "取消", isAwaitingConfirmation: true, isWorkerRunning: true) == .confirm(false))
+        #expect(DesktopVoiceIntentRouter.route(utterance: "停止任务", isAwaitingConfirmation: false, isWorkerRunning: true) == .cancelWorker)
+        #expect(DesktopVoiceIntentRouter.route(utterance: "改成选第二个", isAwaitingConfirmation: false, isWorkerRunning: true) == .steerWorker("改成选第二个"))
+        #expect(DesktopVoiceIntentRouter.route(utterance: "打开抖音", isAwaitingConfirmation: false, isWorkerRunning: false) == .dispatchWorker("打开抖音"))
+        #expect(DesktopVoiceIntentRouter.route(utterance: "帮我看看屏幕上写了什么", isAwaitingConfirmation: false, isWorkerRunning: false) == .dispatchWorker("帮我看看屏幕上写了什么"))
+        #expect(DesktopVoiceIntentRouter.route(utterance: "你好呀", isAwaitingConfirmation: false, isWorkerRunning: false) == .none)
+    }
+
+    @Test("Doubao provider config persists appID and speaker while remaining compatible with WorkerProviderFactory")
+    func doubaoConfigAndFactory() throws {
+        let cfg = SkyConfiguration(
+            liveProvider: ProviderEndpointConfig(
+                kind: .doubao,
+                baseURL: ProviderEndpointConfig.defaultDoubaoRealtimeURL,
+                model: DoubaoBinaryProtocol.defaultResourceID,
+                appID: "12345678",
+                speaker: "zh_female_vv_jupiter_bigtts"
+            ),
+            workerProvider: ProviderEndpointConfig(
+                kind: .doubao,
+                baseURL: ProviderEndpointConfig.defaultDoubaoArkBaseURL,
+                model: "doubao-1-5-vision-pro-32k-250115"
+            )
+        )
+        let data = try JSONEncoder().encode(cfg)
+        let decoded = try JSONDecoder().decode(SkyConfiguration.self, from: data)
+        #expect(decoded.liveProvider.kind == .doubao)
+        #expect(decoded.liveProvider.appID == "12345678")
+        #expect(decoded.liveProvider.speaker == "zh_female_vv_jupiter_bigtts")
+        #expect(decoded.workerProvider.kind == .doubao)
+
+        let live = RealtimeSessionFactory.makeProvider(config: decoded.liveProvider)
+        #expect(live.providerKind == .doubao)
+        #expect(live.supportsNativeVision == false)
+    }
 }

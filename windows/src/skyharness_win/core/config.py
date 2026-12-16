@@ -16,6 +16,7 @@ from .models import AudioMonitoringMode, OperatingMode, VoiceTriggerMode
 
 class ProviderKind(str, Enum):
     GEMINI = "gemini"
+    DOUBAO = "doubao"
     ANTHROPIC = "anthropic"
     OPENAI_COMPATIBLE = "openAICompatible"
 
@@ -23,6 +24,7 @@ class ProviderKind(str, Enum):
     def display_name(self) -> str:
         return {
             ProviderKind.GEMINI: "Google Gemini",
+            ProviderKind.DOUBAO: "豆包 (火山引擎)",
             ProviderKind.ANTHROPIC: "Anthropic Claude",
             ProviderKind.OPENAI_COMPATIBLE: "OpenAI-Compatible",
         }[self]
@@ -31,9 +33,18 @@ class ProviderKind(str, Enum):
     def env_var(self) -> str:
         return {
             ProviderKind.GEMINI: "GEMINI_API_KEY",
+            ProviderKind.DOUBAO: "ARK_API_KEY",
             ProviderKind.ANTHROPIC: "ANTHROPIC_API_KEY",
             ProviderKind.OPENAI_COMPATIBLE: "OPENAI_API_KEY",
         }[self]
+
+
+DOUBAO_SPEECH_ACCOUNT = "doubaoSpeech"
+DOUBAO_SPEECH_ENV_VAR = "VOLC_SPEECH_ACCESS_KEY"
+DEFAULT_DOUBAO_ARK_BASE_URL = "https://ark.cn-beijing.volces.com/api/v3"
+DEFAULT_DOUBAO_ARK_MODEL = "doubao-1-5-vision-pro-32k-250115"
+DEFAULT_DOUBAO_REALTIME_URL = "wss://openspeech.bytedance.com/api/v3/realtime/dialogue"
+DEFAULT_DOUBAO_SPEAKER = "zh_female_vv_jupiter_bigtts"
 
 
 @dataclass
@@ -41,6 +52,8 @@ class ProviderEndpointConfig:
     kind: ProviderKind
     model: str
     base_url: str | None = None
+    app_id: str | None = None
+    speaker: str | None = None
 
 
 @dataclass
@@ -100,11 +113,15 @@ class SkyConfig:
                 "kind": self.live_provider.kind.value,
                 "model": self.live_provider.model,
                 "baseURL": self.live_provider.base_url,
+                "appID": self.live_provider.app_id,
+                "speaker": self.live_provider.speaker,
             },
             "workerProvider": {
                 "kind": self.worker_provider.kind.value,
                 "model": self.worker_provider.model,
                 "baseURL": self.worker_provider.base_url,
+                "appID": self.worker_provider.app_id,
+                "speaker": self.worker_provider.speaker,
             },
             "privacy": {
                 "excludedProcesses": list(self.privacy.excluded_processes),
@@ -151,11 +168,15 @@ class SkyConfig:
             kind=ProviderKind(lp_raw.get("kind", defaults.live_provider.kind.value)),
             model=str(lp_raw.get("model") or defaults.live_provider.model),
             base_url=lp_raw.get("baseURL"),
+            app_id=lp_raw.get("appID"),
+            speaker=lp_raw.get("speaker"),
         )
         worker_provider = ProviderEndpointConfig(
             kind=ProviderKind(wp_raw.get("kind", defaults.worker_provider.kind.value)),
             model=str(wp_raw.get("model") or defaults.worker_provider.model),
             base_url=wp_raw.get("baseURL"),
+            app_id=wp_raw.get("appID"),
+            speaker=wp_raw.get("speaker"),
         )
         privacy = PrivacyConfig(
             excluded_processes=list(priv_raw.get("excludedProcesses") or defaults.privacy.excluded_processes),
@@ -217,6 +238,9 @@ class CredentialStore(Protocol):
     def api_key(self, provider: ProviderKind) -> str | None: ...
     def save_api_key(self, key: str, provider: ProviderKind) -> None: ...
     def delete_api_key(self, provider: ProviderKind) -> None: ...
+    def secret(self, account: str, env_var: str) -> str | None: ...
+    def save_secret(self, value: str, account: str) -> None: ...
+    def delete_secret(self, account: str) -> None: ...
 
 
 class KeyringCredentialStore:
@@ -232,20 +256,29 @@ class KeyringCredentialStore:
         self._env = env if env is not None else dict(os.environ)
 
     def api_key(self, provider: ProviderKind) -> str | None:
-        env_val = self._env.get(provider.env_var, "").strip()
+        return self.secret(provider.value, provider.env_var)
+
+    def save_api_key(self, key: str, provider: ProviderKind) -> None:
+        self.save_secret(key, provider.value)
+
+    def delete_api_key(self, provider: ProviderKind) -> None:
+        self.delete_secret(provider.value)
+
+    def secret(self, account: str, env_var: str) -> str | None:
+        env_val = self._env.get(env_var, "").strip()
         if env_val:
             return env_val
         try:
-            stored = keyring.get_password(self._service, provider.value)
+            stored = keyring.get_password(self._service, account)
             return stored.strip() if stored and stored.strip() else None
         except Exception:
             return None
 
-    def save_api_key(self, key: str, provider: ProviderKind) -> None:
-        keyring.set_password(self._service, provider.value, key.strip())
+    def save_secret(self, value: str, account: str) -> None:
+        keyring.set_password(self._service, account, value.strip())
 
-    def delete_api_key(self, provider: ProviderKind) -> None:
+    def delete_secret(self, account: str) -> None:
         try:
-            keyring.delete_password(self._service, provider.value)
+            keyring.delete_password(self._service, account)
         except keyring.errors.PasswordDeleteError:
             pass

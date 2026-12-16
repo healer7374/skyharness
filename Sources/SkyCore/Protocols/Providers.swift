@@ -45,14 +45,21 @@ public enum RealtimeSessionEvent: Sendable {
 
 public protocol RealtimeSessionProvider: Sendable {
     var providerKind: ProviderKind { get }
+    var supportsNativeVision: Bool { get }
     var events: AsyncStream<RealtimeSessionEvent> { get }
 
     func connect(systemInstruction: String) async throws
     func disconnect() async
     func sendAudioPCM(_ pcm16Data: Data) async throws
     func sendVideoFrameJPEG(_ jpegData: Data) async throws
+    func sendActivitySignal(active: Bool) async throws
     func sendTextTurn(_ text: String) async throws
     func sendToolResponse(_ response: RealtimeToolResponse) async throws
+}
+
+public extension RealtimeSessionProvider {
+    var supportsNativeVision: Bool { true }
+    func sendActivitySignal(active: Bool) async throws {}
 }
 
 // MARK: - Worker Back-End Protocol (Slow Path)

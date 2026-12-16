@@ -170,8 +170,15 @@ public enum L10n {
         case labelInterfaceLanguage
         case labelVoiceLanguage
         case sectionFastPath
+        case labelLiveProvider
         case labelLiveModel
+        case labelDoubaoAppID
+        case labelDoubaoSpeaker
         case labelCustomBaseURL
+        case sectionPresets
+        case presetDoubaoFull
+        case presetGeminiFull
+        case presetHybrid
         case sectionSlowPath
         case labelWorkerProvider
         case labelWorkerModelID
@@ -181,6 +188,8 @@ public enum L10n {
         case keyPastePlaceholder
         case keySave
         case keyGeminiLabel
+        case keyDoubaoArkLabel
+        case keyDoubaoSpeechLabel
         case keyAnthropicLabel
         case keyOpenAILabel
         case sectionAdaptive
@@ -304,18 +313,27 @@ public enum L10n {
         .sectionLanguage: "Language & Voice",
         .labelInterfaceLanguage: "Interface Language",
         .labelVoiceLanguage: "AI Speech Language",
-        .sectionFastPath: "Fast Path — Realtime Front-End (Gemini Live)",
+        .sectionPresets: "Quick Provider Presets",
+        .presetDoubaoFull: "Doubao Full Stack (CN Direct)",
+        .presetGeminiFull: "Gemini Full Stack (Fast)",
+        .presetHybrid: "Gemini Live + Doubao Worker",
+        .sectionFastPath: "Fast Path — Realtime Voice",
+        .labelLiveProvider: "Voice Provider",
         .labelLiveModel: "Live Model",
+        .labelDoubaoAppID: "Volcengine Speech App ID",
+        .labelDoubaoSpeaker: "Doubao Voice Speaker",
         .labelCustomBaseURL: "Custom Base URL (optional)",
         .sectionSlowPath: "Slow Path — Pluggable Background Worker",
         .labelWorkerProvider: "Worker Provider",
         .labelWorkerModelID: "Worker Model ID",
-        .labelWorkerBaseURL: "Custom Base URL (OpenRouter / Ollama / Gateway)",
+        .labelWorkerBaseURL: "Custom Base URL (Volcengine Ark / OpenRouter / Ollama)",
         .sectionAPIKeys: "API Keys (macOS Keychain — Env vars override)",
         .keyConfiguredPlaceholder: "Configured (Keychain or Env)",
-        .keyPastePlaceholder: "Paste key...",
+        .keyPastePlaceholder: "Paste key / token...",
         .keySave: "Save",
         .keyGeminiLabel: "Gemini (GEMINI_API_KEY)",
+        .keyDoubaoArkLabel: "Doubao Ark Vision (ARK_API_KEY)",
+        .keyDoubaoSpeechLabel: "Doubao Speech Token (VOLC_SPEECH_ACCESS_KEY)",
         .keyAnthropicLabel: "Anthropic (ANTHROPIC_API_KEY)",
         .keyOpenAILabel: "OpenAI-Compat (OPENAI_API_KEY)",
         .sectionAdaptive: "Adaptive Streaming & Persistence",
@@ -390,7 +408,7 @@ public enum L10n {
         .menuQuit: "退出 SkyHarness",
 
         .hudReady: "就绪 — 按 ⌃Space 开启语音",
-        .hudConnecting: "正在连接 Gemini Live...",
+        .hudConnecting: "正在连接实时语音...",
         .hudListening: "聆听中 — 随时开口即可打断",
         .hudListeningPTT: "已连接 — 按住右 Option 键说话",
         .hudSpeakingPTT: "正在说话（按住说话模式）...",
@@ -437,18 +455,27 @@ public enum L10n {
         .sectionLanguage: "语言与语音偏好",
         .labelInterfaceLanguage: "界面语言",
         .labelVoiceLanguage: "AI 语音回复语言",
-        .sectionFastPath: "前台快速通道（Gemini Live 实时流）",
+        .sectionPresets: "一键模型预设（快速切换国内直连 / 海外链路）",
+        .presetDoubaoFull: "豆包全链路（国内直连）",
+        .presetGeminiFull: "Gemini 全链路（快速版）",
+        .presetHybrid: "Gemini 语音 + 豆包视觉",
+        .sectionFastPath: "前台快速通道（实时语音流）",
+        .labelLiveProvider: "实时语音提供商",
         .labelLiveModel: "实时语音模型",
+        .labelDoubaoAppID: "火山语音 App ID",
+        .labelDoubaoSpeaker: "豆包发音人 (Speaker)",
         .labelCustomBaseURL: "自定义 Base URL（可选）",
-        .sectionSlowPath: "后台多步执行（可插拔 Worker 模型）",
+        .sectionSlowPath: "后台多步执行（可插拔视觉 Worker）",
         .labelWorkerProvider: "后台模型提供商",
-        .labelWorkerModelID: "后台模型 ID",
-        .labelWorkerBaseURL: "自定义 Base URL（OpenRouter / Ollama / 中转站）",
+        .labelWorkerModelID: "后台模型 ID / 接入点",
+        .labelWorkerBaseURL: "自定义 Base URL（火山方舟 / OpenRouter / Ollama）",
         .sectionAPIKeys: "API 密钥（存 macOS 钥匙串，环境变量优先）",
         .keyConfiguredPlaceholder: "已配置（钥匙串或环境变量）",
-        .keyPastePlaceholder: "粘贴 API Key...",
+        .keyPastePlaceholder: "粘贴 API Key / Token...",
         .keySave: "保存",
         .keyGeminiLabel: "Gemini (GEMINI_API_KEY)",
+        .keyDoubaoArkLabel: "豆包视觉 · 火山方舟 (ARK_API_KEY)",
+        .keyDoubaoSpeechLabel: "豆包实时语音 Token (VOLC_SPEECH_ACCESS_KEY)",
         .keyAnthropicLabel: "Anthropic (ANTHROPIC_API_KEY)",
         .keyOpenAILabel: "OpenAI 兼容 (OPENAI_API_KEY)",
         .sectionAdaptive: "自适应省流与配置持久化",

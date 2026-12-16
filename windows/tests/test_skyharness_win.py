@@ -431,5 +431,81 @@ def test_gemini_live_realtime_input_payloads_and_worker_retry_policy() -> None:
     assert WorkerRetryPolicy.extract_readable_error(raw_err) == "High demand right now"
 
 
+def test_doubao_binary_protocol_intent_router_and_config_roundtrip(tmp_path: Path) -> None:
+    import gzip
+    import struct
+    from skyharness_win.live.doubao_realtime import DoubaoBinaryProtocol, DoubaoEventCode, RealtimeSessionFactory
+    from skyharness_win.worker.intent_router import DesktopVoiceIntentRouter
+
+    # 1. StartConnection round-trip
+    start_conn = DoubaoBinaryProtocol.encode_client_full_request(DoubaoEventCode.START_CONNECTION)
+    dec_conn = DoubaoBinaryProtocol.decode_server_frame(start_conn)
+    assert dec_conn is not None
+    assert dec_conn.event_code == DoubaoEventCode.START_CONNECTION
+    assert dec_conn.payload == b"{}"
+
+    # 2. Raw PCM audio TaskRequest round-trip
+    audio_frame = DoubaoBinaryProtocol.encode_client_audio_request("sess-win-1", b"\x10\x20\x30\x40")
+    dec_audio = DoubaoBinaryProtocol.decode_server_frame(audio_frame)
+    assert dec_audio is not None
+    assert dec_audio.event_code == DoubaoEventCode.TASK_REQUEST
+    assert dec_audio.session_or_connect_id == "sess-win-1"
+    assert dec_audio.payload == b"\x10\x20\x30\x40"
+
+    # 3. GZIP server response frame decode
+    body = '{"content":"好的，正在打开抖音"}'.encode("utf-8")
+    gz = gzip.compress(body)
+    sid = b"sess-win-1"
+    srv = (
+        DoubaoBinaryProtocol.build_header(
+            DoubaoBinaryProtocol.MSG_SERVER_FULL,
+            DoubaoBinaryProtocol.FLAG_WITH_EVENT,
+            DoubaoBinaryProtocol.SERIALIZATION_JSON,
+            DoubaoBinaryProtocol.COMPRESSION_GZIP,
+        )
+        + struct.pack(">i", DoubaoEventCode.CHAT_RESPONSE)
+        + struct.pack(">I", len(sid))
+        + sid
+        + struct.pack(">I", len(gz))
+        + gz
+    )
+    dec_srv = DoubaoBinaryProtocol.decode_server_frame(srv)
+    assert dec_srv is not None
+    assert dec_srv.event_code == DoubaoEventCode.CHAT_RESPONSE
+    assert dec_srv.payload == body
+
+    # 4. DesktopVoiceIntentRouter
+    assert DesktopVoiceIntentRouter.route("确认执行", is_awaiting_confirmation=True).approved is True
+    assert DesktopVoiceIntentRouter.route("取消", is_awaiting_confirmation=True).approved is False
+    assert DesktopVoiceIntentRouter.route("停止任务", is_worker_running=True).kind == "cancelWorker"
+    assert DesktopVoiceIntentRouter.route("打开抖音").kind == "dispatchWorker"
+    assert DesktopVoiceIntentRouter.route("你好呀").kind == "none"
+
+    # 5. Config persistence & RealtimeSessionFactory
+    store = ConfigStore(tmp_path / "doubao.json")
+    cfg = SkyConfig(
+        live_provider=ProviderEndpointConfig(
+            kind=ProviderKind.DOUBAO,
+            model="volc.speech.dialog",
+            base_url="wss://openspeech.bytedance.com/api/v3/realtime/dialogue",
+            app_id="app-888",
+            speaker="zh_female_vv_jupiter_bigtts",
+        ),
+        worker_provider=ProviderEndpointConfig(
+            kind=ProviderKind.DOUBAO,
+            model="doubao-1-5-vision-pro-32k-250115",
+            base_url="https://ark.cn-beijing.volces.com/api/v3",
+        ),
+    )
+    store.save(cfg)
+    loaded = store.load()
+    assert loaded.live_provider.kind == ProviderKind.DOUBAO
+    assert loaded.live_provider.app_id == "app-888"
+    assert loaded.live_provider.speaker == "zh_female_vv_jupiter_bigtts"
+    client = RealtimeSessionFactory.make_provider(loaded.live_provider)
+    assert client.supports_native_vision is False
+
+
+
 
 

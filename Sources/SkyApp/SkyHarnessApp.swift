@@ -1,5 +1,6 @@
 import AppKit
 import SkyCore
+import SkyLive
 import SkyOverlay
 import SkyTrace
 import SwiftUI
@@ -732,6 +733,8 @@ private struct AuroraCommandView: View {
 private struct AuroraSettingsView: View {
     @ObservedObject var controller: SkyAppController
     @State private var geminiKey = ""
+    @State private var doubaoArkKey = ""
+    @State private var doubaoSpeechToken = ""
     @State private var anthropicKey = ""
     @State private var openAIKey = ""
     private let theme = SkyThemeTokens.auroraGlass
@@ -739,6 +742,36 @@ private struct AuroraSettingsView: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 14) {
+                AuroraCard(theme: theme, padding: 16) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        sectionHeader(controller.t(.sectionPresets), icon: "sparkles")
+                        HStack(spacing: 8) {
+                            Button(controller.t(.presetDoubaoFull)) {
+                                controller.applyDoubaoFullStackPreset()
+                            }
+                            .buttonStyle(AuroraPillButtonStyle(
+                                tone: (controller.config.liveProvider.kind == .doubao && controller.config.workerProvider.kind == .doubao) ? .aurora : .neutral,
+                                theme: theme
+                            ))
+                            Button(controller.t(.presetHybrid)) {
+                                controller.applyHybridPreset()
+                            }
+                            .buttonStyle(AuroraPillButtonStyle(
+                                tone: (controller.config.liveProvider.kind == .gemini && controller.config.workerProvider.kind == .doubao) ? .aurora : .neutral,
+                                theme: theme
+                            ))
+                            Button(controller.t(.presetGeminiFull)) {
+                                controller.applyGeminiFullStackPreset()
+                            }
+                            .buttonStyle(AuroraPillButtonStyle(
+                                tone: (controller.config.liveProvider.kind == .gemini && controller.config.workerProvider.kind == .gemini) ? .aurora : .neutral,
+                                theme: theme
+                            ))
+                            Spacer()
+                        }
+                    }
+                }
+
                 AuroraCard(theme: theme, padding: 16) {
                     VStack(alignment: .leading, spacing: 12) {
                         sectionHeader(controller.t(.sectionLanguage), icon: "globe")
@@ -769,8 +802,51 @@ private struct AuroraSettingsView: View {
                 AuroraCard(theme: theme, padding: 16) {
                     VStack(alignment: .leading, spacing: 12) {
                         sectionHeader(controller.t(.sectionFastPath), icon: "bolt.horizontal.fill")
+                        settingRow(controller.t(.labelLiveProvider)) {
+                            Picker("", selection: $controller.config.liveProvider.kind) {
+                                Text(ProviderKind.gemini.displayName).tag(ProviderKind.gemini)
+                                Text(ProviderKind.doubao.displayName).tag(ProviderKind.doubao)
+                            }
+                            .labelsHidden()
+                            .frame(width: 220)
+                            .onChange(of: controller.config.liveProvider.kind) { _, newKind in
+                                if newKind == .doubao {
+                                    controller.config.liveProvider.model = DoubaoBinaryProtocol.defaultResourceID
+                                    controller.config.liveProvider.baseURL = ProviderEndpointConfig.defaultDoubaoRealtimeURL
+                                    if controller.config.liveProvider.speaker == nil {
+                                        controller.config.liveProvider.speaker = ProviderEndpointConfig.defaultDoubaoSpeaker
+                                    }
+                                } else {
+                                    controller.config.liveProvider.model = "gemini-4-live"
+                                    controller.config.liveProvider.baseURL = nil
+                                }
+                            }
+                        }
                         settingRow(controller.t(.labelLiveModel)) {
-                            auroraTextField($controller.config.liveProvider.model, placeholder: "gemini-4-live")
+                            auroraTextField(
+                                $controller.config.liveProvider.model,
+                                placeholder: controller.config.liveProvider.kind == .doubao ? "volc.speech.dialog" : "gemini-4-live"
+                            )
+                        }
+                        if controller.config.liveProvider.kind == .doubao {
+                            settingRow(controller.t(.labelDoubaoAppID)) {
+                                auroraTextField(
+                                    Binding(
+                                        get: { controller.config.liveProvider.appID ?? "" },
+                                        set: { controller.config.liveProvider.appID = $0.isEmpty ? nil : $0 }
+                                    ),
+                                    placeholder: "火山语音控制台 App ID"
+                                )
+                            }
+                            settingRow(controller.t(.labelDoubaoSpeaker)) {
+                                auroraTextField(
+                                    Binding(
+                                        get: { controller.config.liveProvider.speaker ?? "" },
+                                        set: { controller.config.liveProvider.speaker = $0.isEmpty ? nil : $0 }
+                                    ),
+                                    placeholder: ProviderEndpointConfig.defaultDoubaoSpeaker
+                                )
+                            }
                         }
                         settingRow(controller.t(.labelCustomBaseURL)) {
                             auroraTextField(
@@ -778,7 +854,9 @@ private struct AuroraSettingsView: View {
                                     get: { controller.config.liveProvider.baseURL ?? "" },
                                     set: { controller.config.liveProvider.baseURL = $0.isEmpty ? nil : $0 }
                                 ),
-                                placeholder: "https://generativelanguage.googleapis.com"
+                                placeholder: controller.config.liveProvider.kind == .doubao
+                                    ? ProviderEndpointConfig.defaultDoubaoRealtimeURL
+                                    : "https://generativelanguage.googleapis.com"
                             )
                         }
                     }
@@ -797,14 +875,27 @@ private struct AuroraSettingsView: View {
                             .frame(width: 220)
                             .onChange(of: controller.config.workerProvider.kind) { _, newKind in
                                 switch newKind {
-                                case .gemini: controller.config.workerProvider.model = "gemini-4-hydrogen"
-                                case .anthropic: controller.config.workerProvider.model = "claude-sonnet-4-20250514"
-                                case .openAICompatible: controller.config.workerProvider.model = "gpt-4.1"
+                                case .gemini:
+                                    controller.config.workerProvider.model = "gemini-3.5-flash-lite"
+                                    controller.config.workerProvider.baseURL = nil
+                                case .doubao:
+                                    controller.config.workerProvider.model = ProviderEndpointConfig.defaultDoubaoArkModel
+                                    controller.config.workerProvider.baseURL = ProviderEndpointConfig.defaultDoubaoArkBaseURL
+                                case .anthropic:
+                                    controller.config.workerProvider.model = "claude-sonnet-4-20250514"
+                                    controller.config.workerProvider.baseURL = nil
+                                case .openAICompatible:
+                                    controller.config.workerProvider.model = "gpt-4.1"
                                 }
                             }
                         }
                         settingRow(controller.t(.labelWorkerModelID)) {
-                            auroraTextField($controller.config.workerProvider.model, placeholder: "gemini-4-hydrogen")
+                            auroraTextField(
+                                $controller.config.workerProvider.model,
+                                placeholder: controller.config.workerProvider.kind == .doubao
+                                    ? "doubao-1-5-vision-pro-32k-250115 或 ep-xxxx"
+                                    : "gemini-3.5-flash-lite"
+                            )
                         }
                         settingRow(controller.t(.labelWorkerBaseURL)) {
                             auroraTextField(
@@ -812,7 +903,9 @@ private struct AuroraSettingsView: View {
                                     get: { controller.config.workerProvider.baseURL ?? "" },
                                     set: { controller.config.workerProvider.baseURL = $0.isEmpty ? nil : $0 }
                                 ),
-                                placeholder: "OpenRouter / Ollama / Gateway URL"
+                                placeholder: controller.config.workerProvider.kind == .doubao
+                                    ? ProviderEndpointConfig.defaultDoubaoArkBaseURL
+                                    : "OpenRouter / Ollama / Gateway URL"
                             )
                         }
                     }
@@ -821,6 +914,14 @@ private struct AuroraSettingsView: View {
                 AuroraCard(theme: theme, padding: 16) {
                     VStack(alignment: .leading, spacing: 12) {
                         sectionHeader(controller.t(.sectionAPIKeys), icon: "key.fill")
+                        keyRow(controller.t(.keyDoubaoArkLabel), provider: .doubao, text: $doubaoArkKey)
+                        secretRow(
+                            controller.t(.keyDoubaoSpeechLabel),
+                            isConfigured: controller.hasDoubaoSpeechToken(),
+                            text: $doubaoSpeechToken
+                        ) { value in
+                            controller.saveDoubaoSpeechToken(value)
+                        }
                         keyRow(controller.t(.keyGeminiLabel), provider: .gemini, text: $geminiKey)
                         keyRow(controller.t(.keyAnthropicLabel), provider: .anthropic, text: $anthropicKey)
                         keyRow(controller.t(.keyOpenAILabel), provider: .openAICompatible, text: $openAIKey)
@@ -893,13 +994,24 @@ private struct AuroraSettingsView: View {
     }
 
     private func keyRow(_ title: String, provider: ProviderKind, text: Binding<String>) -> some View {
+        secretRow(title, isConfigured: controller.hasAPIKey(for: provider), text: text) { value in
+            controller.saveAPIKey(value, for: provider)
+        }
+    }
+
+    private func secretRow(
+        _ title: String,
+        isConfigured: Bool,
+        text: Binding<String>,
+        onSave: @escaping (String) -> Void
+    ) -> some View {
         HStack(spacing: 10) {
             Text(title)
                 .font(.system(size: 12.5))
                 .foregroundStyle(theme.textSecondary)
-                .frame(width: 220, alignment: .leading)
+                .frame(width: 265, alignment: .leading)
             SecureField(
-                controller.hasAPIKey(for: provider) ? controller.t(.keyConfiguredPlaceholder) : controller.t(.keyPastePlaceholder),
+                isConfigured ? controller.t(.keyConfiguredPlaceholder) : controller.t(.keyPastePlaceholder),
                 text: text
             )
             .textFieldStyle(.plain)
@@ -913,7 +1025,7 @@ private struct AuroraSettingsView: View {
                     .overlay(RoundedRectangle(cornerRadius: 8).stroke(theme.borderSubtle, lineWidth: 1))
             )
             Button(controller.t(.keySave)) {
-                controller.saveAPIKey(text.wrappedValue, for: provider)
+                onSave(text.wrappedValue)
                 text.wrappedValue = ""
             }
             .buttonStyle(AuroraPillButtonStyle(tone: .neutral, theme: theme))

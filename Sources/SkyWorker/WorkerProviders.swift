@@ -157,7 +157,14 @@ public enum WorkerResponseParser {
         }
         lines.append("""
         Respond ONLY with valid JSON matching:
-        {"thought":"...","isCompleted":false,"summary":null,"action":{"clickElement":{"elementID":"ax-1","fallbackPoint":{"x":500,"y":500},"targetHint":"..."}}}
+        {"thought":"...","isCompleted":false,"summary":null,"action":<one of the actions below or null when isCompleted=true>}
+        Supported action formats:
+        - Launch app: {"openApp":{"nameOrBundleID":"抖音"}}
+        - Click AX element: {"clickElement":{"elementID":"ax-1","fallbackPoint":{"x":500,"y":500},"targetHint":"..."}}
+        - Click coordinate: {"click":{"point":{"x":500,"y":500},"button":"left","clickCount":1,"targetHint":"..."}}
+        - Type text: {"typeText":{"text":"hello","useClipboard":true,"targetHint":"..."}}
+        - Key combo: {"keyCombo":{"key":"return","modifiers":["command"],"targetHint":"..."}}
+        - Scroll: {"scroll":{"point":{"x":500,"y":500},"deltaX":0,"deltaY":-240}}
         """)
         return lines.joined(separator: "\n\n")
     }
@@ -171,6 +178,13 @@ public enum WorkerProviderFactory {
         switch config.kind {
         case .gemini:
             return GeminiWorkerProvider(endpoint: config, credentialStore: credentialStore)
+        case .doubao:
+            return OpenAICompatibleWorkerProvider(
+                endpoint: config,
+                credentialStore: credentialStore,
+                credentialKind: .doubao,
+                defaultBaseURL: ProviderEndpointConfig.defaultDoubaoArkBaseURL
+            )
         case .anthropic:
             return AnthropicWorkerProvider(endpoint: config, credentialStore: credentialStore)
         case .openAICompatible:
@@ -379,19 +393,30 @@ public struct AnthropicWorkerProvider: WorkerModelProvider {
     }
 }
 
-// MARK: - 3. OpenAI-Compatible Worker Adapter (OpenAI / OpenRouter / Ollama / Gateways)
+// MARK: - 3. OpenAI-Compatible & Volcengine Ark (Doubao) Worker Adapter
 
 public struct OpenAICompatibleWorkerProvider: WorkerModelProvider {
     public let endpoint: ProviderEndpointConfig
     private let credentialStore: CredentialStore
+    private let credentialKind: ProviderKind
+    private let defaultBaseURL: String
 
-    public init(endpoint: ProviderEndpointConfig, credentialStore: CredentialStore = KeychainCredentialStore()) {
+    public init(
+        endpoint: ProviderEndpointConfig,
+        credentialStore: CredentialStore = KeychainCredentialStore(),
+        credentialKind: ProviderKind = .openAICompatible,
+        defaultBaseURL: String = "https://api.openai.com/v1"
+    ) {
         self.endpoint = endpoint
         self.credentialStore = credentialStore
+        self.credentialKind = credentialKind
+        self.defaultBaseURL = defaultBaseURL
     }
 
     public func planNextStep(observation: WorkerObservation) async throws -> WorkerStepResult {
-        let base = (endpoint.baseURL?.isEmpty == false ? endpoint.baseURL! : "https://api.openai.com/v1")
+        let base = (endpoint.baseURL?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            ? endpoint.baseURL!.trimmingCharacters(in: .whitespacesAndNewlines)
+            : defaultBaseURL)
             .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         let urlString = "\(base)/chat/completions"
         guard let url = URL(string: urlString) else {
@@ -399,10 +424,10 @@ public struct OpenAICompatibleWorkerProvider: WorkerModelProvider {
         }
 
         // Local endpoints (e.g. Ollama / LM Studio) may not require a key.
-        let apiKey = credentialStore.apiKey(for: .openAICompatible)
+        let apiKey = credentialStore.apiKey(for: credentialKind)
         let isLocal = base.contains("localhost") || base.contains("127.0.0.1")
         if !isLocal, (apiKey == nil || apiKey?.isEmpty == true) {
-            throw WorkerProviderError.missingAPIKey(.openAICompatible)
+            throw WorkerProviderError.missingAPIKey(credentialKind)
         }
 
         var contentParts: [[String: Any]] = [
@@ -417,13 +442,37 @@ public struct OpenAICompatibleWorkerProvider: WorkerModelProvider {
             ])
         }
 
-        let body: [String: Any] = [
+        let (data, latencyMs) = try await postChatCompletion(
+            url: url,
+            apiKey: apiKey,
+            contentParts: contentParts,
+            includeResponseFormat: true
+        )
+
+        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let choices = json["choices"] as? [[String: Any]],
+              let message = choices.first?["message"] as? [String: Any],
+              let text = message["content"] as? String else {
+            throw WorkerProviderError.malformedModelJSON(String(data: data, encoding: .utf8) ?? "")
+        }
+        return try WorkerResponseParser.parseStep(from: text, latencyMs: latencyMs)
+    }
+
+    private func postChatCompletion(
+        url: URL,
+        apiKey: String?,
+        contentParts: [[String: Any]],
+        includeResponseFormat: Bool
+    ) async throws -> (Data, Int) {
+        var body: [String: Any] = [
             "model": endpoint.model,
-            "response_format": ["type": "json_object"],
             "messages": [
                 ["role": "user", "content": contentParts],
             ],
         ]
+        if includeResponseFormat {
+            body["response_format"] = ["type": "json_object"]
+        }
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
@@ -451,15 +500,19 @@ public struct OpenAICompatibleWorkerProvider: WorkerModelProvider {
         }
 
         if let http = lastResponse as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-            throw WorkerProviderError.httpError(statusCode: http.statusCode, body: String(data: lastData, encoding: .utf8) ?? "")
+            let bodyText = String(data: lastData, encoding: .utf8) ?? ""
+            // Some vision / GUI models (e.g. Doubao UI-TARS, Qwen-VL, Ollama) reject response_format=json_object.
+            if http.statusCode == 400 && includeResponseFormat &&
+                (bodyText.lowercased().contains("response_format") || bodyText.lowercased().contains("json_object")) {
+                return try await postChatCompletion(
+                    url: url,
+                    apiKey: apiKey,
+                    contentParts: contentParts,
+                    includeResponseFormat: false
+                )
+            }
+            throw WorkerProviderError.httpError(statusCode: http.statusCode, body: bodyText)
         }
-
-        guard let json = try JSONSerialization.jsonObject(with: lastData) as? [String: Any],
-              let choices = json["choices"] as? [[String: Any]],
-              let message = choices.first?["message"] as? [String: Any],
-              let text = message["content"] as? String else {
-            throw WorkerProviderError.malformedModelJSON(String(data: lastData, encoding: .utf8) ?? "")
-        }
-        return try WorkerResponseParser.parseStep(from: text, latencyMs: latencyMs)
+        return (lastData, latencyMs)
     }
 }

@@ -6,7 +6,13 @@ import threading
 from datetime import datetime
 from pathlib import Path
 
-from ..core.config import ProviderKind
+from ..core.config import (
+    DEFAULT_DOUBAO_ARK_BASE_URL,
+    DEFAULT_DOUBAO_ARK_MODEL,
+    DEFAULT_DOUBAO_REALTIME_URL,
+    DEFAULT_DOUBAO_SPEAKER,
+    ProviderKind,
+)
 from ..core.geometry import NormalizedPoint, NormalizedRect
 from ..core.i18n import AppLanguage, VoiceLanguagePreference
 from ..core.models import (
@@ -384,6 +390,17 @@ def main() -> None:
     form.setContentsMargins(18, 16, 18, 16)
     form.setSpacing(10)
 
+    preset_row = QtWidgets.QHBoxLayout()
+    btn_preset_doubao = QtWidgets.QPushButton()
+    btn_preset_doubao.setObjectName("auroraPrimary")
+    btn_preset_hybrid = QtWidgets.QPushButton()
+    btn_preset_gemini = QtWidgets.QPushButton()
+    preset_row.addWidget(btn_preset_doubao)
+    preset_row.addWidget(btn_preset_hybrid)
+    preset_row.addWidget(btn_preset_gemini)
+    preset_row.addStretch(1)
+    form.addRow("Presets:", preset_row)
+
     lbl_ui_lang = QtWidgets.QLabel()
     settings_lang_combo = QtWidgets.QComboBox()
     for lang in AppLanguage:
@@ -399,15 +416,51 @@ def main() -> None:
     )
     form.addRow(lbl_voice_lang, voice_lang_combo)
 
+    lbl_live_provider = QtWidgets.QLabel()
+    live_provider_combo = QtWidgets.QComboBox()
+    for i, lp in enumerate((ProviderKind.GEMINI, ProviderKind.DOUBAO)):
+        live_provider_combo.addItem(lp.display_name, lp)
+        if lp == orch.config.live_provider.kind:
+            live_provider_combo.setCurrentIndex(i)
+    form.addRow(lbl_live_provider, live_provider_combo)
+
     lbl_live_model = QtWidgets.QLabel()
     live_model_edit = QtWidgets.QLineEdit(orch.config.live_provider.model)
     live_model_edit.textChanged.connect(lambda v: (setattr(orch.config.live_provider, "model", v.strip()), orch.save_config()))
     form.addRow(lbl_live_model, live_model_edit)
 
+    lbl_doubao_app_id = QtWidgets.QLabel()
+    doubao_app_id_edit = QtWidgets.QLineEdit(orch.config.live_provider.app_id or "")
+    doubao_app_id_edit.setPlaceholderText("Volcengine Speech App ID")
+    doubao_app_id_edit.textChanged.connect(
+        lambda v: (setattr(orch.config.live_provider, "app_id", v.strip() or None), orch.save_config())
+    )
+    form.addRow(lbl_doubao_app_id, doubao_app_id_edit)
+
+    lbl_doubao_speaker = QtWidgets.QLabel()
+    doubao_speaker_edit = QtWidgets.QLineEdit(orch.config.live_provider.speaker or DEFAULT_DOUBAO_SPEAKER)
+    doubao_speaker_edit.textChanged.connect(
+        lambda v: (setattr(orch.config.live_provider, "speaker", v.strip() or None), orch.save_config())
+    )
+    form.addRow(lbl_doubao_speaker, doubao_speaker_edit)
+
     lbl_live_url = QtWidgets.QLabel()
     live_url_edit = QtWidgets.QLineEdit(orch.config.live_provider.base_url or "")
     live_url_edit.textChanged.connect(lambda v: (setattr(orch.config.live_provider, "base_url", v.strip() or None), orch.save_config()))
     form.addRow(lbl_live_url, live_url_edit)
+
+    def _on_live_provider(idx: int) -> None:
+        kind: ProviderKind = live_provider_combo.itemData(idx)
+        orch.config.live_provider.kind = kind
+        if kind == ProviderKind.DOUBAO:
+            live_model_edit.setText("volc.speech.dialog")
+            live_url_edit.setText(DEFAULT_DOUBAO_REALTIME_URL)
+        else:
+            live_model_edit.setText("gemini-4-live")
+            live_url_edit.setText("")
+        orch.save_config()
+
+    live_provider_combo.currentIndexChanged.connect(_on_live_provider)
 
     lbl_worker_provider = QtWidgets.QLabel()
     worker_provider_combo = QtWidgets.QComboBox()
@@ -424,11 +477,14 @@ def main() -> None:
         kind: ProviderKind = worker_provider_combo.itemData(idx)
         orch.config.worker_provider.kind = kind
         defaults = {
-            ProviderKind.GEMINI: "gemini-4-hydrogen",
-            ProviderKind.ANTHROPIC: "claude-sonnet-4-20250514",
-            ProviderKind.OPENAI_COMPATIBLE: "gpt-4.1",
+            ProviderKind.GEMINI: ("gemini-3.5-flash-lite", ""),
+            ProviderKind.DOUBAO: (DEFAULT_DOUBAO_ARK_MODEL, DEFAULT_DOUBAO_ARK_BASE_URL),
+            ProviderKind.ANTHROPIC: ("claude-sonnet-4-20250514", ""),
+            ProviderKind.OPENAI_COMPATIBLE: ("gpt-4.1", ""),
         }
-        worker_model_edit.setText(defaults[kind])
+        model_id, url_val = defaults[kind]
+        worker_model_edit.setText(model_id)
+        worker_url_edit.setText(url_val)
         orch.save_config()
 
     worker_provider_combo.currentIndexChanged.connect(_on_worker_provider)
@@ -437,6 +493,26 @@ def main() -> None:
     form.addRow(lbl_worker_provider, worker_provider_combo)
     form.addRow(lbl_worker_model, worker_model_edit)
     form.addRow(lbl_worker_url, worker_url_edit)
+
+    def _sync_fields_from_config() -> None:
+        for i in range(live_provider_combo.count()):
+            if live_provider_combo.itemData(i) == orch.config.live_provider.kind:
+                live_provider_combo.blockSignals(True)
+                live_provider_combo.setCurrentIndex(i)
+                live_provider_combo.blockSignals(False)
+        for i in range(worker_provider_combo.count()):
+            if worker_provider_combo.itemData(i) == orch.config.worker_provider.kind:
+                worker_provider_combo.blockSignals(True)
+                worker_provider_combo.setCurrentIndex(i)
+                worker_provider_combo.blockSignals(False)
+        live_model_edit.setText(orch.config.live_provider.model)
+        live_url_edit.setText(orch.config.live_provider.base_url or "")
+        worker_model_edit.setText(orch.config.worker_provider.model)
+        worker_url_edit.setText(orch.config.worker_provider.base_url or "")
+
+    btn_preset_doubao.clicked.connect(lambda: (orch.apply_doubao_full_stack_preset(), _sync_fields_from_config()))
+    btn_preset_hybrid.clicked.connect(lambda: (orch.apply_hybrid_preset(), _sync_fields_from_config()))
+    btn_preset_gemini.clicked.connect(lambda: (orch.apply_gemini_full_stack_preset(), _sync_fields_from_config()))
 
     lbl_diff = QtWidgets.QLabel()
     diff_spin = QtWidgets.QSpinBox()
@@ -464,6 +540,18 @@ def main() -> None:
         row.addWidget(save_btn)
         form.addRow(f"{provider.display_name} Key:", row)
         key_inputs.append((provider, inp, save_btn))
+
+    speech_row = QtWidgets.QHBoxLayout()
+    doubao_speech_inp = QtWidgets.QLineEdit()
+    doubao_speech_inp.setEchoMode(QtWidgets.QLineEdit.EchoMode.Password)
+    doubao_speech_save = QtWidgets.QPushButton()
+    doubao_speech_save.clicked.connect(
+        lambda: (orch.save_doubao_speech_token(doubao_speech_inp.text()), doubao_speech_inp.clear())
+    )
+    speech_row.addWidget(doubao_speech_inp, 1)
+    speech_row.addWidget(doubao_speech_save)
+    lbl_doubao_speech_key = QtWidgets.QLabel()
+    form.addRow(lbl_doubao_speech_key, speech_row)
 
     reset_btn = QtWidgets.QPushButton()
     reset_btn.setObjectName("auroraDanger")
@@ -643,9 +731,15 @@ def main() -> None:
                 if pref_item == orch.config.voice_language_preference:
                     voice_lang_combo.setCurrentIndex(idx)
 
+            btn_preset_doubao.setText(t("preset_doubao"))
+            btn_preset_hybrid.setText(t("preset_hybrid"))
+            btn_preset_gemini.setText(t("preset_gemini"))
             lbl_ui_lang.setText(t("lbl_ui_lang"))
             lbl_voice_lang.setText(t("lbl_voice_lang"))
+            lbl_live_provider.setText(t("lbl_live_provider"))
             lbl_live_model.setText(t("lbl_live_model"))
+            lbl_doubao_app_id.setText(t("lbl_doubao_app_id"))
+            lbl_doubao_speaker.setText(t("lbl_doubao_speaker"))
             lbl_live_url.setText(t("lbl_live_url"))
             lbl_worker_provider.setText(t("lbl_worker_provider"))
             lbl_worker_model.setText(t("lbl_worker_model"))
@@ -658,6 +752,11 @@ def main() -> None:
                 configured = orch.credentials.api_key(p) is not None
                 inp.setPlaceholderText(t("key_configured") if configured else f"Paste {p.env_var}...")
                 btn.setText(t("btn_save"))
+            lbl_doubao_speech_key.setText(t("key_doubao_speech"))
+            doubao_speech_inp.setPlaceholderText(
+                t("key_configured") if orch.has_doubao_speech_token() else "Paste VOLC_SPEECH_ACCESS_KEY..."
+            )
+            doubao_speech_save.setText(t("btn_save"))
 
             preview_label.setText(t("trace_preview_empty"))
             act_open.setText(t("tray_open"))

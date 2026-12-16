@@ -139,6 +139,8 @@ struct SkyEvalCLI {
         switch name.lowercased() {
         case "gemini":
             return WorkerProviderFactory.makeProvider(config: ProviderEndpointConfig(kind: .gemini, baseURL: baseURL, model: model))
+        case "doubao", "ark", "volcengine":
+            return WorkerProviderFactory.makeProvider(config: ProviderEndpointConfig(kind: .doubao, baseURL: baseURL, model: model))
         case "anthropic", "claude":
             return WorkerProviderFactory.makeProvider(config: ProviderEndpointConfig(kind: .anthropic, baseURL: baseURL, model: model))
         case "openai", "openai-compatible":
@@ -150,7 +152,8 @@ struct SkyEvalCLI {
 
     private static func defaultModel(for providerName: String) -> String {
         switch providerName.lowercased() {
-        case "gemini": return "gemini-4-hydrogen"
+        case "gemini": return "gemini-3.5-flash-lite"
+        case "doubao", "ark", "volcengine": return ProviderEndpointConfig.defaultDoubaoArkModel
         case "anthropic", "claude": return "claude-sonnet-4-20250514"
         case "openai", "openai-compatible": return "gpt-4.1"
         default: return "offline-mock-v1"

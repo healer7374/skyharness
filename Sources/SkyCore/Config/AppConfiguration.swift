@@ -3,12 +3,14 @@ import Security
 
 public enum ProviderKind: String, Codable, Sendable, CaseIterable {
     case gemini
+    case doubao
     case anthropic
     case openAICompatible
 
     public var displayName: String {
         switch self {
         case .gemini: return "Google Gemini"
+        case .doubao: return "豆包 (火山引擎)"
         case .anthropic: return "Anthropic Claude"
         case .openAICompatible: return "OpenAI-Compatible"
         }
@@ -17,22 +19,45 @@ public enum ProviderKind: String, Codable, Sendable, CaseIterable {
     public var environmentVariableName: String {
         switch self {
         case .gemini: return "GEMINI_API_KEY"
+        case .doubao: return "ARK_API_KEY"
         case .anthropic: return "ANTHROPIC_API_KEY"
         case .openAICompatible: return "OPENAI_API_KEY"
         }
     }
 }
 
+public enum CredentialAccount {
+    public static let doubaoSpeechAccessToken = "doubaoSpeech"
+    public static let doubaoSpeechEnvVar = "VOLC_SPEECH_ACCESS_KEY"
+}
+
 public struct ProviderEndpointConfig: Codable, Sendable, Equatable {
+    public static let defaultDoubaoArkBaseURL = "https://ark.cn-beijing.volces.com/api/v3"
+    public static let defaultDoubaoArkModel = "doubao-1-5-vision-pro-32k-250115"
+    public static let defaultDoubaoRealtimeURL = "wss://openspeech.bytedance.com/api/v3/realtime/dialogue"
+    public static let defaultDoubaoSpeaker = "zh_female_vv_jupiter_bigtts"
+
     public var kind: ProviderKind
-    /// Optional custom Base URL (supports gateways, OpenRouter, or local Ollama/LM Studio).
+    /// Optional custom Base URL (supports gateways, Volcengine Ark, OpenRouter, or local Ollama/LM Studio).
     public var baseURL: String?
     public var model: String
+    /// Optional App ID required by services such as Volcengine Doubao Realtime Speech (`X-Api-App-ID`).
+    public var appID: String?
+    /// Optional TTS voice speaker identifier (e.g. `zh_female_vv_jupiter_bigtts`).
+    public var speaker: String?
 
-    public init(kind: ProviderKind, baseURL: String? = nil, model: String) {
+    public init(
+        kind: ProviderKind,
+        baseURL: String? = nil,
+        model: String,
+        appID: String? = nil,
+        speaker: String? = nil
+    ) {
         self.kind = kind
         self.baseURL = baseURL
         self.model = model
+        self.appID = appID
+        self.speaker = speaker
     }
 }
 
@@ -179,6 +204,15 @@ public protocol CredentialStore: Sendable {
     func apiKey(for provider: ProviderKind) -> String?
     func saveAPIKey(_ key: String, for provider: ProviderKind) throws
     func deleteAPIKey(for provider: ProviderKind) throws
+    func secret(forAccount account: String, envVar: String) -> String?
+    func saveSecret(_ value: String, forAccount account: String) throws
+    func deleteSecret(forAccount account: String) throws
+}
+
+public extension CredentialStore {
+    func secret(forAccount account: String, envVar: String) -> String? { nil }
+    func saveSecret(_ value: String, forAccount account: String) throws {}
+    func deleteSecret(forAccount account: String) throws {}
 }
 
 public enum CredentialStoreError: Error, LocalizedError, Sendable {
@@ -207,19 +241,31 @@ public struct KeychainCredentialStore: CredentialStore {
     }
 
     public func apiKey(for provider: ProviderKind) -> String? {
-        if let envValue = environment[provider.environmentVariableName],
-           !envValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return envValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        return readFromKeychain(account: provider.rawValue)
+        secret(forAccount: provider.rawValue, envVar: provider.environmentVariableName)
     }
 
     public func saveAPIKey(_ key: String, for provider: ProviderKind) throws {
-        let data = Data(key.utf8)
+        try saveSecret(key, forAccount: provider.rawValue)
+    }
+
+    public func deleteAPIKey(for provider: ProviderKind) throws {
+        try deleteSecret(forAccount: provider.rawValue)
+    }
+
+    public func secret(forAccount account: String, envVar: String) -> String? {
+        if let envValue = environment[envVar],
+           !envValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return envValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return readFromKeychain(account: account)
+    }
+
+    public func saveSecret(_ value: String, forAccount account: String) throws {
+        let data = Data(value.utf8)
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
-            kSecAttrAccount as String: provider.rawValue,
+            kSecAttrAccount as String: account,
         ]
         SecItemDelete(query as CFDictionary)
 
@@ -232,11 +278,11 @@ public struct KeychainCredentialStore: CredentialStore {
         }
     }
 
-    public func deleteAPIKey(for provider: ProviderKind) throws {
+    public func deleteSecret(forAccount account: String) throws {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
-            kSecAttrAccount as String: provider.rawValue,
+            kSecAttrAccount as String: account,
         ]
         let status = SecItemDelete(query as CFDictionary)
         guard status == errSecSuccess || status == errSecItemNotFound else {

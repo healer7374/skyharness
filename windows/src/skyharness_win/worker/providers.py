@@ -8,7 +8,13 @@ from typing import Any, Protocol
 
 import httpx
 
-from ..core.config import CredentialStore, KeyringCredentialStore, ProviderEndpointConfig, ProviderKind
+from ..core.config import (
+    DEFAULT_DOUBAO_ARK_BASE_URL,
+    CredentialStore,
+    KeyringCredentialStore,
+    ProviderEndpointConfig,
+    ProviderKind,
+)
 from ..core.geometry import NormalizedPoint
 from ..core.models import (
     ControlAction,
@@ -162,8 +168,14 @@ class WorkerResponseParser:
 
         lines.append(
             "Respond ONLY with valid JSON matching:\n"
-            '{"thought":"...","isCompleted":false,"summary":null,'
-            '"action":{"clickElement":{"elementID":"uia-1","fallbackPoint":{"x":500,"y":500},"targetHint":"..."}}}'
+            '{"thought":"...","isCompleted":false,"summary":null,"action":<one of the actions below or null when isCompleted=true>}\n'
+            "Supported action formats:\n"
+            '- Launch app: {"openApp":{"nameOrBundleID":"抖音"}}\n'
+            '- Click UIA element: {"clickElement":{"elementID":"uia-1","fallbackPoint":{"x":500,"y":500},"targetHint":"..."}}\n'
+            '- Click coordinate: {"click":{"point":{"x":500,"y":500},"button":"left","clickCount":1,"targetHint":"..."}}\n'
+            '- Type text: {"typeText":{"text":"hello","useClipboard":true,"targetHint":"..."}}\n'
+            '- Key combo: {"keyCombo":{"key":"enter","modifiers":["control"],"targetHint":"..."}}\n'
+            '- Scroll: {"scroll":{"point":{"x":500,"y":500},"deltaX":0,"deltaY":-240}}'
         )
         return "\n\n".join(lines)
 
@@ -177,6 +189,13 @@ class WorkerProviderFactory:
         creds = credential_store or KeyringCredentialStore()
         if config.kind == ProviderKind.GEMINI:
             return GeminiWorkerProvider(config, creds)
+        if config.kind == ProviderKind.DOUBAO:
+            return OpenAICompatibleWorkerProvider(
+                config,
+                creds,
+                credential_kind=ProviderKind.DOUBAO,
+                default_base_url=DEFAULT_DOUBAO_ARK_BASE_URL,
+            )
         if config.kind == ProviderKind.ANTHROPIC:
             return AnthropicWorkerProvider(config, creds)
         return OpenAICompatibleWorkerProvider(config, creds)
@@ -360,17 +379,25 @@ class AnthropicWorkerProvider:
 
 
 class OpenAICompatibleWorkerProvider:
-    def __init__(self, endpoint: ProviderEndpointConfig, creds: CredentialStore) -> None:
+    def __init__(
+        self,
+        endpoint: ProviderEndpointConfig,
+        creds: CredentialStore,
+        credential_kind: ProviderKind = ProviderKind.OPENAI_COMPATIBLE,
+        default_base_url: str = "https://api.openai.com/v1",
+    ) -> None:
         self.endpoint = endpoint
         self._creds = creds
+        self._credential_kind = credential_kind
+        self._default_base_url = default_base_url
 
     async def plan_next_step(self, observation: WorkerObservation) -> WorkerStepResult:
-        base = (self.endpoint.base_url or "https://api.openai.com/v1").rstrip("/")
+        base = ((self.endpoint.base_url or "").strip() or self._default_base_url).rstrip("/")
         url = f"{base}/chat/completions"
-        api_key = self._creds.api_key(ProviderKind.OPENAI_COMPATIBLE)
+        api_key = self._creds.api_key(self._credential_kind)
         is_local = "localhost" in base or "127.0.0.1" in base
         if not is_local and not api_key:
-            raise RuntimeError("Missing OPENAI_API_KEY.")
+            raise RuntimeError(f"Missing {self._credential_kind.env_var}.")
 
         content: list[dict[str, Any]] = [{"type": "text", "text": WorkerResponseParser.build_user_prompt(observation)}]
         if observation.screenshot_jpeg:
@@ -381,11 +408,24 @@ class OpenAICompatibleWorkerProvider:
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
 
-        body = {
+        payload, latency_ms = await self._post_chat(url, headers, content, include_response_format=True)
+        text = payload["choices"][0]["message"]["content"]
+        return WorkerResponseParser.parse_step(text, latency_ms)
+
+    async def _post_chat(
+        self,
+        url: str,
+        headers: dict[str, str],
+        content: list[dict[str, Any]],
+        *,
+        include_response_format: bool,
+    ) -> tuple[dict[str, Any], int]:
+        body: dict[str, Any] = {
             "model": self.endpoint.model,
-            "response_format": {"type": "json_object"},
             "messages": [{"role": "user", "content": content}],
         }
+        if include_response_format:
+            body["response_format"] = {"type": "json_object"}
         resp: httpx.Response | None = None
         latency_ms = 0
         for attempt in range(1, 3):
@@ -399,9 +439,10 @@ class OpenAICompatibleWorkerProvider:
             break
         assert resp is not None
         if not (200 <= resp.status_code < 300):
+            low = resp.text.lower()
+            if resp.status_code == 400 and include_response_format and ("response_format" in low or "json_object" in low):
+                return await self._post_chat(url, headers, content, include_response_format=False)
             raise RuntimeError(
                 f"Provider HTTP {resp.status_code}: {WorkerRetryPolicy.extract_readable_error(resp.text)}"
             )
-        payload = resp.json()
-        text = payload["choices"][0]["message"]["content"]
-        return WorkerResponseParser.parse_step(text, latency_ms)
+        return resp.json(), latency_ms

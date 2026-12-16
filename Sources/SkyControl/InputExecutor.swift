@@ -225,28 +225,92 @@ public actor InputExecutor {
     }
 
     private func openApplication(_ nameOrBundleID: String) async throws {
+        let trimmed = nameOrBundleID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw SkyControlError.appLaunchFailed(nameOrBundleID)
+        }
+
+        let aliases: [String: [String]] = [
+            "抖音": ["抖音", "Douyin"],
+            "douyin": ["抖音", "Douyin"],
+            "微信": ["WeChat", "微信"],
+            "wechat": ["WeChat", "微信"],
+            "浏览器": ["Safari", "Google Chrome"],
+            "chrome": ["Google Chrome", "Chrome"],
+            "谷歌浏览器": ["Google Chrome"],
+            "备忘录": ["Notes"],
+            "设置": ["System Settings"],
+            "系统设置": ["System Settings"],
+            "终端": ["Terminal"],
+            "访达": ["Finder"],
+            "飞书": ["Lark", "Feishu", "飞书"],
+            "钉钉": ["DingTalk", "钉钉"],
+            "音乐": ["Music", "NeteaseMusic", "QQMusic"],
+            "网易云音乐": ["NeteaseMusic"],
+            "qq音乐": ["QQMusic"],
+        ]
+        var namesToTry = [trimmed]
+        if let mapped = aliases[trimmed.lowercased()] {
+            for item in mapped where !namesToTry.contains(item) {
+                namesToTry.append(item)
+            }
+        }
+
         let url: URL? = await MainActor.run {
             let workspace = NSWorkspace.shared
-            if let byBundle = workspace.urlForApplication(withBundleIdentifier: nameOrBundleID) {
-                return byBundle
+            let fm = FileManager.default
+            for candidate in namesToTry {
+                if let byBundle = workspace.urlForApplication(withBundleIdentifier: candidate) {
+                    return byBundle
+                }
+                let directPaths = [
+                    "/Applications/\(candidate).app",
+                    NSHomeDirectory() + "/Applications/\(candidate).app",
+                    "/System/Applications/\(candidate).app",
+                    "/System/Applications/Utilities/\(candidate).app",
+                ]
+                for path in directPaths where fm.fileExists(atPath: path) {
+                    return URL(fileURLWithPath: path)
+                }
             }
-            let candidates = [
-                "/Applications/\(nameOrBundleID).app",
-                "/System/Applications/\(nameOrBundleID).app",
-                "/System/Applications/Utilities/\(nameOrBundleID).app",
-            ]
-            for path in candidates where FileManager.default.fileExists(atPath: path) {
-                return URL(fileURLWithPath: path)
+            // Case-insensitive fallback scan of /Applications and ~/Applications
+            let searchDirs = ["/Applications", NSHomeDirectory() + "/Applications", "/System/Applications"]
+            let loweredTargets = Set(namesToTry.map { $0.lowercased() })
+            for dir in searchDirs {
+                if let entries = try? fm.contentsOfDirectory(atPath: dir) {
+                    for entry in entries where entry.hasSuffix(".app") {
+                        let base = String(entry.dropLast(4)).lowercased()
+                        if loweredTargets.contains(base) {
+                            return URL(fileURLWithPath: "\(dir)/\(entry)")
+                        }
+                    }
+                }
             }
             return nil
         }
 
-        guard let appURL = url else {
-            throw SkyControlError.appLaunchFailed(nameOrBundleID)
+        if let appURL = url {
+            let config = NSWorkspace.OpenConfiguration()
+            config.activates = true
+            _ = try await NSWorkspace.shared.openApplication(at: appURL, configuration: config)
+            return
         }
-        let config = NSWorkspace.OpenConfiguration()
-        config.activates = true
-        _ = try await NSWorkspace.shared.openApplication(at: appURL, configuration: config)
+
+        // Last-resort `/usr/bin/open -a` fallback (supports localized Spotlight display names)
+        for candidate in namesToTry {
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+            proc.arguments = ["-a", candidate]
+            proc.standardOutput = Pipe()
+            proc.standardError = Pipe()
+            if (try? proc.run()) != nil {
+                proc.waitUntilExit()
+                if proc.terminationStatus == 0 {
+                    return
+                }
+            }
+        }
+        throw SkyControlError.appLaunchFailed(trimmed)
     }
 
     public static func virtualKeyCode(for key: String) -> CGKeyCode? {

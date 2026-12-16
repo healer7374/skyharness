@@ -30,7 +30,10 @@ class _OfflineMockProvider:
 
 def _default_model(provider: str) -> str:
     return {
-        "gemini": "gemini-4-hydrogen",
+        "gemini": "gemini-3.5-flash-lite",
+        "doubao": "doubao-1-5-vision-pro-32k-250115",
+        "ark": "doubao-1-5-vision-pro-32k-250115",
+        "volcengine": "doubao-1-5-vision-pro-32k-250115",
         "anthropic": "claude-sonnet-4-20250514",
         "claude": "claude-sonnet-4-20250514",
         "openai": "gpt-4.1",
@@ -42,6 +45,8 @@ def _make_provider(name: str, model: str, base_url: str | None) -> WorkerModelPr
     lower = name.lower()
     if lower == "gemini":
         return WorkerProviderFactory.make_provider(ProviderEndpointConfig(ProviderKind.GEMINI, model, base_url))
+    if lower in ("doubao", "ark", "volcengine"):
+        return WorkerProviderFactory.make_provider(ProviderEndpointConfig(ProviderKind.DOUBAO, model, base_url))
     if lower in ("anthropic", "claude"):
         return WorkerProviderFactory.make_provider(ProviderEndpointConfig(ProviderKind.ANTHROPIC, model, base_url))
     if lower in ("openai", "openai-compatible"):

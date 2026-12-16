@@ -9,7 +9,19 @@ from dataclasses import dataclass
 from ..control.interrupts import GlobalInterruptAndHotkeyMonitor, SafetyInterruptCoordinator
 from ..control.uia_inspector import UIAutomationInspector, get_foreground_process_info
 from ..control.win32_input import Win32InputExecutor
-from ..core.config import ConfigStore, KeyringCredentialStore, ProviderKind, SkyConfig
+from ..core.config import (
+    DEFAULT_DOUBAO_ARK_BASE_URL,
+    DEFAULT_DOUBAO_ARK_MODEL,
+    DEFAULT_DOUBAO_REALTIME_URL,
+    DEFAULT_DOUBAO_SPEAKER,
+    DOUBAO_SPEECH_ACCOUNT,
+    DOUBAO_SPEECH_ENV_VAR,
+    ConfigStore,
+    KeyringCredentialStore,
+    ProviderEndpointConfig,
+    ProviderKind,
+    SkyConfig,
+)
 from ..core.geometry import DisplayGeometry, NormalizedPoint, NormalizedRect, ScreenRect
 from ..core.i18n import AppLanguage, L10n, ResolvedLanguage, VoiceLanguagePreference
 from ..core.models import (
@@ -26,11 +38,13 @@ from ..core.models import (
 )
 from ..core.safety import HighRiskCategory, SafetyEvaluationContext, SafetyPolicyEngine
 from ..live.audio_pipeline import VoiceAudioPipeline
+from ..live.doubao_realtime import DoubaoBinaryProtocol, DoubaoRealtimeClient, RealtimeSessionFactory
 from ..live.gemini_live import GeminiLiveClient
 from ..trace.recorder import TraceRecorder
 from ..vision.adaptive_filter import FrameRefreshSignal
 from ..vision.capture import ScreenCaptureService
 from ..worker.dispatcher import FastPathToolDispatcher
+from ..worker.intent_router import DesktopVoiceIntentRouter
 from ..worker.providers import WorkerProviderFactory
 from ..worker.runner import WorkerEnvironment, WorkerSnapshotBundle, WorkerTaskRunner
 
@@ -91,7 +105,7 @@ class SkyWindowsOrchestrator:
         self.emergency_stopped = False
         self.human_takeover_active = False
         self._state = LiveSessionState.IDLE
-        self._live_client: GeminiLiveClient | None = None
+        self._live_client: GeminiLiveClient | DoubaoRealtimeClient | None = None
         self._live_task: asyncio.Task[None] | None = None
         self._audio_send_task: asyncio.Task[None] | None = None
         self._audio_queue: asyncio.Queue[bytes] | None = None
@@ -150,7 +164,7 @@ class SkyWindowsOrchestrator:
         self.is_live_active = True
         self._update_hud(LiveSessionState.CONNECTING, self.t("hud_connecting"))
 
-        client = GeminiLiveClient(endpoint=self.config.live_provider, credential_store=self.credentials)
+        client = RealtimeSessionFactory.make_provider(self.config.live_provider, self.credentials)
         self._live_client = client
 
         async def _run() -> None:
@@ -190,12 +204,13 @@ class SkyWindowsOrchestrator:
                     on_input_pcm16=_enqueue_pcm,
                     initially_muted=initially_muted,
                 )
-                self._video_task = asyncio.create_task(self._video_loop(client))
+                if client.supports_native_vision:
+                    self._video_task = asyncio.create_task(self._video_loop(client))
                 self._update_hud(
                     LiveSessionState.LISTENING,
                     self.t("hud_listening_ptt") if initially_muted else self.t("hud_listening"),
                 )
-                self.callbacks.on_log("Gemini Live connected + audio/screen streaming active.")
+                self.callbacks.on_log(f"{self.config.live_provider.kind.display_name} live connected.")
 
                 async for event in client.events():
                     await self._handle_live_event(event, client)
@@ -261,7 +276,7 @@ class SkyWindowsOrchestrator:
             )
             self._update_hud(LiveSessionState.LISTENING, subtitle)
 
-    async def _video_loop(self, client: GeminiLiveClient) -> None:
+    async def _video_loop(self, client: GeminiLiveClient | DoubaoRealtimeClient) -> None:
         async for frame in self.capture_service.frame_stream(
             self.config.privacy,
             fps=1.0,
@@ -290,7 +305,9 @@ class SkyWindowsOrchestrator:
         if self._live_client:
             await self._live_client.send_activity_signal(active=pressed)
 
-    async def _handle_live_event(self, event: RealtimeSessionEvent, client: GeminiLiveClient) -> None:
+    async def _handle_live_event(
+        self, event: RealtimeSessionEvent, client: GeminiLiveClient | DoubaoRealtimeClient
+    ) -> None:
         if event.kind == "connected":
             self._update_hud(LiveSessionState.LISTENING, "Connected — listening...")
             await self.frame_refresh_signal.request_immediate_frame()
@@ -309,8 +326,11 @@ class SkyWindowsOrchestrator:
         elif event.kind == "inputTranscript" and event.text:
             self._update_hud(LiveSessionState.LISTENING, f"You: {event.text}")
             await self.frame_refresh_signal.request_immediate_frame()
-            if event.is_final and self.trace_recorder:
-                self.trace_recorder.record("transcript", f"User: {event.text}")
+            if event.is_final:
+                if self.trace_recorder:
+                    self.trace_recorder.record("transcript", f"User: {event.text}")
+                if not client.supports_native_vision:
+                    await self._route_spoken_intent(event.text, client)
         elif event.kind == "outputTranscript" and event.text:
             self._update_hud(LiveSessionState.SPEAKING, event.text)
             if event.is_final and self.trace_recorder:
@@ -327,7 +347,26 @@ class SkyWindowsOrchestrator:
             if self.trace_recorder:
                 self.trace_recorder.record("error", event.text)
 
-    async def _handle_tool_call(self, call: RealtimeToolCall, client: GeminiLiveClient) -> None:
+    async def _route_spoken_intent(
+        self, utterance: str, client: GeminiLiveClient | DoubaoRealtimeClient
+    ) -> None:
+        intent = DesktopVoiceIntentRouter.route(
+            utterance,
+            is_awaiting_confirmation=self._pending_confirm_future is not None,
+            is_worker_running=self.is_worker_running,
+        )
+        if intent.kind == "confirm" and intent.approved is not None:
+            self.resolve_confirmation(intent.approved)
+        elif intent.kind == "cancelWorker":
+            await self.cancel_worker_task()
+        elif intent.kind == "steerWorker" and intent.text:
+            await self.worker_runner.steer(intent.text)
+        elif intent.kind == "dispatchWorker" and intent.text:
+            await self.start_worker_task(intent.text, notify_client=client)
+
+    async def _handle_tool_call(
+        self, call: RealtimeToolCall, client: GeminiLiveClient | DoubaoRealtimeClient
+    ) -> None:
         self.callbacks.on_log(f"Live tool call: {call.name}")
         try:
             cmd = FastPathToolDispatcher.parse(call)
@@ -421,7 +460,9 @@ class SkyWindowsOrchestrator:
 
     # MARK: - Background Worker
 
-    async def start_worker_task(self, goal: str, notify_client: GeminiLiveClient | None = None) -> None:
+    async def start_worker_task(
+        self, goal: str, notify_client: GeminiLiveClient | DoubaoRealtimeClient | None = None
+    ) -> None:
         if self._worker_task:
             self._worker_task.cancel()
         if self.callbacks.on_error_banner:
@@ -594,6 +635,50 @@ class SkyWindowsOrchestrator:
             self.trace_recorder.record("axCaptured", summary, latency_ms=latency, snapshot_file_name=file_name)
             self.callbacks.on_traces_changed()
 
+    def apply_doubao_full_stack_preset(self) -> None:
+        self.config.live_provider = ProviderEndpointConfig(
+            kind=ProviderKind.DOUBAO,
+            model=DoubaoBinaryProtocol.DEFAULT_RESOURCE_ID,
+            base_url=DEFAULT_DOUBAO_REALTIME_URL,
+            app_id=self.config.live_provider.app_id,
+            speaker=self.config.live_provider.speaker or DEFAULT_DOUBAO_SPEAKER,
+        )
+        self.config.worker_provider = ProviderEndpointConfig(
+            kind=ProviderKind.DOUBAO,
+            model=DEFAULT_DOUBAO_ARK_MODEL,
+            base_url=DEFAULT_DOUBAO_ARK_BASE_URL,
+        )
+        self.save_config()
+        self.callbacks.on_log("Applied Doubao Full Stack (CN Direct) preset.")
+
+    def apply_gemini_full_stack_preset(self) -> None:
+        self.config.live_provider = ProviderEndpointConfig(
+            kind=ProviderKind.GEMINI,
+            model="gemini-4-live",
+            base_url=None,
+        )
+        self.config.worker_provider = ProviderEndpointConfig(
+            kind=ProviderKind.GEMINI,
+            model="gemini-3.5-flash-lite",
+            base_url=None,
+        )
+        self.save_config()
+        self.callbacks.on_log("Applied Gemini Full Stack (Fast) preset.")
+
+    def apply_hybrid_preset(self) -> None:
+        self.config.live_provider = ProviderEndpointConfig(
+            kind=ProviderKind.GEMINI,
+            model="gemini-4-live",
+            base_url=None,
+        )
+        self.config.worker_provider = ProviderEndpointConfig(
+            kind=ProviderKind.DOUBAO,
+            model=DEFAULT_DOUBAO_ARK_MODEL,
+            base_url=DEFAULT_DOUBAO_ARK_BASE_URL,
+        )
+        self.save_config()
+        self.callbacks.on_log("Applied Gemini Live + Doubao Vision preset.")
+
     def save_api_key(self, provider: ProviderKind, key: str) -> None:
         if key.strip():
             self.credentials.save_api_key(key.strip(), provider)
@@ -601,6 +686,17 @@ class SkyWindowsOrchestrator:
         else:
             self.credentials.delete_api_key(provider)
             self.callbacks.on_log(f"Removed {provider.display_name} key.")
+
+    def has_doubao_speech_token(self) -> bool:
+        return self.credentials.secret(DOUBAO_SPEECH_ACCOUNT, DOUBAO_SPEECH_ENV_VAR) is not None
+
+    def save_doubao_speech_token(self, token: str) -> None:
+        if token.strip():
+            self.credentials.save_secret(token.strip(), DOUBAO_SPEECH_ACCOUNT)
+            self.callbacks.on_log("Saved Doubao Speech Access Token to Credential Manager.")
+        else:
+            self.credentials.delete_secret(DOUBAO_SPEECH_ACCOUNT)
+            self.callbacks.on_log("Removed Doubao Speech Access Token.")
 
     async def _async_show_annotation(self, item: AnnotationItem) -> None:
         self.callbacks.on_show_annotation(item)
