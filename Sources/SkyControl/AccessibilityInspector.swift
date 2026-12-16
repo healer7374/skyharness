@@ -6,6 +6,8 @@ import SkyCore
 /// Reads macOS Accessibility (`AXUIElement`) trees from the frontmost application
 /// while strictly redacting `AXSecureTextField` (password) values.
 public struct AccessibilityInspector: Sendable {
+    public static let messagingTimeoutSeconds: Float = 0.35
+
     public init() {}
 
     public static func hasPermission(prompt: Bool = false) -> Bool {
@@ -24,12 +26,18 @@ public struct AccessibilityInspector: Sendable {
         guard let app = NSWorkspace.shared.frontmostApplication else {
             return nil
         }
+        let systemWide = AXUIElementCreateSystemWide()
+        _ = AXUIElementSetMessagingTimeout(systemWide, Self.messagingTimeoutSeconds)
         let pid = app.processIdentifier
         let appElement = AXUIElementCreateApplication(pid)
+        _ = AXUIElementSetMessagingTimeout(appElement, Self.messagingTimeoutSeconds)
 
         let windowElement: AXUIElement? =
             copyElementAttribute(appElement, attribute: kAXFocusedWindowAttribute)
             ?? firstWindow(of: appElement)
+        if let windowElement {
+            _ = AXUIElementSetMessagingTimeout(windowElement, Self.messagingTimeoutSeconds)
+        }
 
         var counter = 0
         let rootNode: AXElementNode? = windowElement.map { window in
@@ -61,9 +69,11 @@ public struct AccessibilityInspector: Sendable {
     public func focusedElement(displayGeometry: DisplayGeometry) -> AXElementNode? {
         guard Self.hasPermission(prompt: false) else { return nil }
         let systemWide = AXUIElementCreateSystemWide()
+        _ = AXUIElementSetMessagingTimeout(systemWide, Self.messagingTimeoutSeconds)
         guard let focused = copyElementAttribute(systemWide, attribute: kAXFocusedUIElementAttribute) else {
             return nil
         }
+        _ = AXUIElementSetMessagingTimeout(focused, Self.messagingTimeoutSeconds)
         var counter = 0
         return extractNode(
             from: focused,

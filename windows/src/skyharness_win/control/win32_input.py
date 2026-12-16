@@ -180,11 +180,36 @@ class Win32InputExecutor:
         if delta_x != 0:
             self._send_mouse_input(0, 0, delta_x, MOUSEEVENTF_HWHEEL)
 
+    WINDOWS_APP_ALIASES: dict[str, str] = {
+        "谷歌": "chrome",
+        "谷歌浏览器": "chrome",
+        "浏览器": "msedge",
+        "edge": "msedge",
+        "邮件": "outlookmail:",
+        "日历": "outlookcal:",
+        "设置": "ms-settings:",
+        "系统设置": "ms-settings:",
+        "记事本": "notepad",
+        "计算器": "calc",
+        "终端": "wt",
+        "命令行": "cmd",
+        "资源管理器": "explorer",
+        "文件资源管理器": "explorer",
+        "画图": "mspaint",
+        "任务管理器": "taskmgr",
+    }
+
+    @classmethod
+    def resolve_app_target(cls, name: str) -> str:
+        trimmed = name.strip()
+        return cls.WINDOWS_APP_ALIASES.get(trimmed.lower(), trimmed)
+
     def _open_app(self, name: str) -> None:
+        target = self.resolve_app_target(name)
         try:
-            os.startfile(name)  # type: ignore[attr-defined]
+            os.startfile(target)  # type: ignore[attr-defined]
         except Exception:
-            subprocess.Popen(["cmd", "/c", "start", "", name], shell=False)
+            subprocess.Popen(["cmd", "/c", "start", "", target], shell=False)
 
     # MARK: - Low-level Win32 SendInput structs
 

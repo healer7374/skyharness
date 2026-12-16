@@ -119,6 +119,7 @@ class SkyWindowsOrchestrator:
         self._idle_watchdog_task: asyncio.Task[None] | None = None
         self._pending_confirm_future: asyncio.Future[bool] | None = None
         self._suppress_live_output: bool = False
+        self._pending_ai_transcript: str = ""
         self._last_voice_activity: float = time.monotonic()
         self._latest_geometry = DisplayGeometry(1, ScreenRect(0, 0, 1920, 1080), 1.0)
         self._virtual_desktop = ScreenRect(0, 0, 1920, 1080)
@@ -127,6 +128,18 @@ class SkyWindowsOrchestrator:
         if self.config.trace_enabled:
             self.trace_recorder = TraceRecorder(TraceRecorder.default_base_directory())
             self.trace_recorder.record("sessionStarted", "SkyHarness Windows session started")
+
+    @property
+    def _suppress_live_model_output(self) -> bool:
+        return self._suppress_live_output
+
+    @_suppress_live_model_output.setter
+    def _suppress_live_model_output(self, value: bool) -> None:
+        self._suppress_live_output = bool(value)
+
+    @property
+    def audio_pipeline(self) -> VoiceAudioPipeline:
+        return self.audio
 
     @property
     def resolved_language(self) -> ResolvedLanguage:
@@ -298,6 +311,7 @@ class SkyWindowsOrchestrator:
         self.emergency_stopped = False
         self.human_takeover_active = False
         self._suppress_live_output = False
+        self._pending_ai_transcript = ""
         self._mark_voice_activity()
         self.is_live_active = True
         self._update_hud(LiveSessionState.CONNECTING, self.t("hud_connecting"))
@@ -368,6 +382,7 @@ class SkyWindowsOrchestrator:
 
     async def stop_live_session(self) -> None:
         self._suppress_live_output = False
+        self._pending_ai_transcript = ""
         current = asyncio.current_task()
         if self._idle_watchdog_task:
             if self._idle_watchdog_task is not current:
@@ -487,11 +502,14 @@ class SkyWindowsOrchestrator:
             if self._suppress_live_output:
                 return
             self._mark_voice_activity()
+            self._pending_ai_transcript = "" if event.is_final else event.text
             self._update_hud(LiveSessionState.SPEAKING, event.text)
             if event.is_final and self.trace_recorder:
                 self.trace_recorder.record("transcript", f"AI: {event.text}")
         elif event.kind == "interrupted":
-            self._suppress_live_output = False
+            if not self.is_worker_running:
+                self._suppress_live_output = False
+                self._pending_ai_transcript = ""
             self._mark_voice_activity()
             self.audio.flush_playback()
             self._update_hud(LiveSessionState.LISTENING, self.t("hud_interrupted"))
@@ -518,9 +536,13 @@ class SkyWindowsOrchestrator:
         elif intent.kind == "cancelWorker":
             await self.cancel_worker_task()
         elif intent.kind == "steerWorker" and intent.text:
+            self._suppress_live_output = True
+            self._pending_ai_transcript = ""
+            self.audio.flush_playback()
             await self.worker_runner.steer(intent.text)
         elif intent.kind == "dispatchWorker" and intent.text:
             self._suppress_live_output = True
+            self._pending_ai_transcript = ""
             self.audio.flush_playback()
             await self.start_worker_task(intent.text, notify_client=client)
 
@@ -568,7 +590,7 @@ class SkyWindowsOrchestrator:
             return '{"status":"annotated"}'
 
         _, proc_name = get_foreground_process_info()
-        focused = self.uia_inspector.focused_element(self._latest_geometry)
+        focused = await asyncio.to_thread(self.uia_inspector.focused_element, self._latest_geometry)
         ctx = SafetyEvaluationContext(
             mode=self.config.operating_mode,
             dry_run=self.config.dry_run,
@@ -692,13 +714,14 @@ class SkyWindowsOrchestrator:
 
         async def _safety_ctx(target_node, intent):  # type: ignore[no-untyped-def]
             _, proc_name = get_foreground_process_info()
+            focused = await asyncio.to_thread(self.uia_inspector.focused_element, self._latest_geometry)
             return SafetyEvaluationContext(
                 mode=self.config.operating_mode,
                 dry_run=self.config.dry_run,
                 emergency_stopped=self.emergency_stopped,
                 human_takeover_active=self.human_takeover_active,
                 target_element=target_node,
-                focused_element=self.uia_inspector.focused_element(self._latest_geometry),
+                focused_element=focused,
                 active_process_name=proc_name,
                 spoken_intent=intent,
             )
@@ -729,7 +752,6 @@ class SkyWindowsOrchestrator:
             except asyncio.CancelledError:
                 return
             self.is_worker_running = False
-            self._suppress_live_output = False
             self._mark_voice_activity()
             msg = f"Worker {outcome.kind} ({outcome.steps_executed} steps): {outcome.summary or outcome.reason or ''}"
             self.callbacks.on_log(msg)
@@ -745,6 +767,9 @@ class SkyWindowsOrchestrator:
                 outcome.summary,
                 outcome.reason,
             )
+            self.audio.flush_playback()
+            self._pending_ai_transcript = ""
+            self._suppress_live_output = False
             if spoken_text and notify_client and self.is_live_active:
                 try:
                     await notify_client.speak_assistant_text(spoken_text)
@@ -756,6 +781,7 @@ class SkyWindowsOrchestrator:
 
     async def cancel_worker_task(self) -> None:
         self._suppress_live_output = False
+        self._pending_ai_transcript = ""
         await self.worker_runner.cancel()
         if self._worker_task:
             self._worker_task.cancel()

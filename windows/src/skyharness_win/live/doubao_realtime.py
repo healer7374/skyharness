@@ -229,38 +229,82 @@ class DoubaoRealtimeClient:
         self._session_id: str = str(uuid.uuid4())
         self._session_ready: bool = False
         self._user_disconnected: bool = False
-        self._reconnect_attempt: int = 0
+        self._consecutive_reconnects: int = 0
         self._latest_asr: str = ""
         self._asr_final_emitted: bool = False
+        self._last_direct_tts_text: str = ""
+        self._direct_tts_started: bool = False
+        self._awaiting_prior_tts_end: bool = False
+        self._server_tts_in_progress: bool = False
+
+    @property
+    def _reconnect_attempt(self) -> int:
+        return self._consecutive_reconnects
+
+    @_reconnect_attempt.setter
+    def _reconnect_attempt(self, value: int) -> None:
+        self._consecutive_reconnects = int(value)
+
+    @property
+    def _receive_task(self) -> asyncio.Task[None] | None:
+        return self._recv_task
+
+    @_receive_task.setter
+    def _receive_task(self, task: asyncio.Task[None] | None) -> None:
+        self._recv_task = task
+
+    async def _close_socket_only(self) -> None:
+        """Closes any active WebSocket session cleanly without cancelling `_recv_task`,
+        preventing self-cancellation when `_attempt_reconnect` runs inside `_receive_loop`."""
+        self._session_ready = False
+        ws = self._ws
+        self._ws = None
+        if ws is not None:
+            try:
+                await ws.close()
+            except Exception:
+                pass
 
     async def connect(self, system_instruction: str) -> None:
         app_id = (self.endpoint.app_id or os.environ.get("VOLC_SPEECH_APP_ID") or "").strip()
         token = self._creds.secret(DOUBAO_SPEECH_ACCOUNT, DOUBAO_SPEECH_ENV_VAR)
         if not token:
             raise RuntimeError("Missing Doubao Speech Access Token / API Key (set in Settings or VOLC_SPEECH_ACCESS_KEY).")
+        if self._recv_task is not None and self._recv_task is not asyncio.current_task():
+            self._recv_task.cancel()
+            self._recv_task = None
+        await self._close_socket_only()
         self._system_instruction = system_instruction
         self._app_id = app_id
         self._access_token = token
         self._user_disconnected = False
-        self._reconnect_attempt = 0
+        self._consecutive_reconnects = 0
         await self._open_socket_and_handshake()
 
     async def disconnect(self) -> None:
         self._user_disconnected = True
         self._session_ready = False
-        if self._ws is not None:
+        self._last_direct_tts_text = ""
+        self._direct_tts_started = False
+        self._awaiting_prior_tts_end = False
+        self._server_tts_in_progress = False
+        if self._recv_task is not None and self._recv_task is not asyncio.current_task():
+            self._recv_task.cancel()
+        self._recv_task = None
+        ws = self._ws
+        self._ws = None
+        if ws is not None:
             try:
-                await self._ws.send(
+                await ws.send(
                     DoubaoBinaryProtocol.encode_client_full_request(DoubaoEventCode.FINISH_SESSION, self._session_id)
                 )
-                await self._ws.send(DoubaoBinaryProtocol.encode_client_full_request(DoubaoEventCode.FINISH_CONNECTION))
-                await self._ws.close()
+                await ws.send(DoubaoBinaryProtocol.encode_client_full_request(DoubaoEventCode.FINISH_CONNECTION))
+                await ws.close()
             except Exception:
-                pass
-            self._ws = None
-        if self._recv_task is not None:
-            self._recv_task.cancel()
-            self._recv_task = None
+                try:
+                    await ws.close()
+                except Exception:
+                    pass
         await self._queue.put(RealtimeSessionEvent(kind="disconnected", reason="Client disconnected"))
         await self._queue.put(None)
 
@@ -296,6 +340,9 @@ class DoubaoRealtimeClient:
         trimmed = text.strip()
         if self._ws is None or not self._session_ready or not trimmed:
             return
+        self._last_direct_tts_text = trimmed
+        self._direct_tts_started = False
+        self._awaiting_prior_tts_end = self._server_tts_in_progress
         start_payload = json.dumps({"start": True, "end": False, "content": trimmed}, ensure_ascii=False).encode("utf-8")
         end_payload = json.dumps({"start": False, "end": True, "content": ""}, ensure_ascii=False).encode("utf-8")
         await self._ws.send(
@@ -317,6 +364,7 @@ class DoubaoRealtimeClient:
         role_with_guard = (
             f"{system_instruction}\n"
             "【重要规则】你已接入 SkyHarness 实时屏幕感知与豆包视觉操作引擎，绝对禁止对用户说“我看不到你的屏幕”或“我是纯语音助手”。"
+            "如果系统注入了当前桌面窗口摘要，可直接据此自然回答桌面概况。"
         )
         payload = {
             "asr": {"extra": {"end_smooth_window_ms": 1200}},
@@ -334,10 +382,14 @@ class DoubaoRealtimeClient:
         return json.dumps(payload, ensure_ascii=False).encode("utf-8")
 
     async def _open_socket_and_handshake(self) -> None:
-        self._session_ready = False
+        await self._close_socket_only()
         self._session_id = str(uuid.uuid4())
         self._latest_asr = ""
         self._asr_final_emitted = False
+        self._last_direct_tts_text = ""
+        self._direct_tts_started = False
+        self._awaiting_prior_tts_end = False
+        self._server_tts_in_progress = False
 
         url = (self.endpoint.base_url or "").strip() or DEFAULT_DOUBAO_REALTIME_URL
         resource_id = (
@@ -410,21 +462,37 @@ class DoubaoRealtimeClient:
             raise last_exc
 
         # Step 2: StartSession
-        sess_payload = self.build_start_session_payload(self._system_instruction)
-        await self._ws.send(
-            DoubaoBinaryProtocol.encode_client_full_request(DoubaoEventCode.START_SESSION, self._session_id, sess_payload)
-        )
-        raw_sess = await self._ws.recv()
-        sess_bytes = raw_sess.encode("utf-8") if isinstance(raw_sess, str) else raw_sess
-        sess_frame = DoubaoBinaryProtocol.decode_server_frame(sess_bytes)
-        if sess_frame is None or sess_frame.message_type == DoubaoBinaryProtocol.MSG_SERVER_ERROR or sess_frame.event_code == DoubaoEventCode.SESSION_FAILED:
-            detail = sess_frame.payload.decode("utf-8", errors="replace") if sess_frame else "invalid frame"
-            raise RuntimeError(f"Doubao StartSession failed: {detail}")
+        try:
+            sess_payload = self.build_start_session_payload(self._system_instruction)
+            await self._ws.send(
+                DoubaoBinaryProtocol.encode_client_full_request(
+                    DoubaoEventCode.START_SESSION, self._session_id, sess_payload
+                )
+            )
+            raw_sess = await self._ws.recv()
+            sess_bytes = raw_sess.encode("utf-8") if isinstance(raw_sess, str) else raw_sess
+            sess_frame = DoubaoBinaryProtocol.decode_server_frame(sess_bytes)
+            if (
+                sess_frame is None
+                or sess_frame.message_type == DoubaoBinaryProtocol.MSG_SERVER_ERROR
+                or sess_frame.event_code == DoubaoEventCode.SESSION_FAILED
+            ):
+                detail = sess_frame.payload.decode("utf-8", errors="replace") if sess_frame else "invalid frame"
+                raise RuntimeError(f"Doubao StartSession failed: {detail}")
+        except Exception:
+            await self._close_socket_only()
+            raise
 
+        # NOTE: Do NOT reset `_consecutive_reconnects = 0` here; reset only on real downstream
+        # dialog frames (450/451/550/352) so dead-upstream 10s disconnects back off cleanly.
         self._session_ready = True
-        self._reconnect_attempt = 0
         await self._queue.put(RealtimeSessionEvent(kind="connected"))
+        old_recv = self._recv_task
+        if old_recv is not None and old_recv is not asyncio.current_task():
+            old_recv.cancel()
         self._recv_task = asyncio.create_task(self._receive_loop(self._ws))
+
+    _open_and_handshake = _open_socket_and_handshake
 
     async def _receive_loop(self, ws: Any) -> None:
         try:
@@ -460,16 +528,50 @@ class DoubaoRealtimeClient:
             return f"Server session reset ({detail})"
 
         if frame.message_type == DoubaoBinaryProtocol.MSG_SERVER_AUDIO or frame.event_code == DoubaoEventCode.TTS_RESPONSE:
+            self._consecutive_reconnects = 0
+            self._server_tts_in_progress = True
+            if self._last_direct_tts_text and not self._awaiting_prior_tts_end:
+                self._direct_tts_started = True
             if frame.payload:
                 await self._queue.put(RealtimeSessionEvent(kind="audioOutputPCM", audio_pcm=frame.payload))
             return None
 
         ev = frame.event_code
-        if ev == DoubaoEventCode.ASR_INFO:
+        if ev == DoubaoEventCode.TTS_SENTENCE_START:
+            self._server_tts_in_progress = True
+            if self._last_direct_tts_text:
+                matched_direct = False
+                if frame.payload:
+                    try:
+                        meta = json.loads(frame.payload.decode("utf-8"))
+                        if isinstance(meta, dict):
+                            tts_type = str(meta.get("tts_type") or "")
+                            txt = str(meta.get("text") or "").strip()
+                            if tts_type == "chat_tts_text" or (
+                                txt and (txt in self._last_direct_tts_text or self._last_direct_tts_text in txt)
+                            ):
+                                matched_direct = True
+                            elif not tts_type and not txt and not self._awaiting_prior_tts_end:
+                                matched_direct = True
+                    except Exception:
+                        if not self._awaiting_prior_tts_end:
+                            matched_direct = True
+                elif not self._awaiting_prior_tts_end:
+                    matched_direct = True
+                if matched_direct:
+                    self._direct_tts_started = True
+                    self._awaiting_prior_tts_end = False
+        elif ev == DoubaoEventCode.ASR_INFO:
+            self._consecutive_reconnects = 0
             self._latest_asr = ""
             self._asr_final_emitted = False
+            self._last_direct_tts_text = ""
+            self._direct_tts_started = False
+            self._awaiting_prior_tts_end = False
+            self._server_tts_in_progress = False
             await self._queue.put(RealtimeSessionEvent(kind="interrupted"))
         elif ev == DoubaoEventCode.ASR_RESPONSE:
+            self._consecutive_reconnects = 0
             try:
                 root = json.loads(frame.payload.decode("utf-8"))
                 results = root.get("results") or []
@@ -495,16 +597,34 @@ class DoubaoRealtimeClient:
             self._latest_asr = ""
             self._asr_final_emitted = False
         elif ev == DoubaoEventCode.CHAT_RESPONSE:
+            self._consecutive_reconnects = 0
             try:
                 root = json.loads(frame.payload.decode("utf-8"))
                 content = str(root.get("content") or "")
                 if content:
+                    if self._last_direct_tts_text and (
+                        content in self._last_direct_tts_text or self._last_direct_tts_text in content
+                    ):
+                        return None
                     await self._queue.put(
                         RealtimeSessionEvent(kind="outputTranscript", text=content, is_final=False)
                     )
             except Exception:
                 pass
-        elif ev in (DoubaoEventCode.CHAT_ENDED, DoubaoEventCode.TTS_ENDED):
+        elif ev == DoubaoEventCode.CHAT_ENDED:
+            # Never clear `_last_direct_tts_text` on CHAT_ENDED (559): ChatTTSText (500) is pure TTS
+            # and finishes on TTS_ENDED (359); trailing prior-turn CHAT_ENDED frames must not wipe it.
+            await self._queue.put(RealtimeSessionEvent(kind="turnCompleted"))
+        elif ev == DoubaoEventCode.TTS_ENDED:
+            self._server_tts_in_progress = False
+            if self._last_direct_tts_text:
+                if self._direct_tts_started:
+                    self._last_direct_tts_text = ""
+                    self._direct_tts_started = False
+                    self._awaiting_prior_tts_end = False
+                else:
+                    # Trailing TTS_ENDED from a prior turn arrived before direct TTS started; preserve guard.
+                    self._awaiting_prior_tts_end = False
             await self._queue.put(RealtimeSessionEvent(kind="turnCompleted"))
         elif ev in (
             DoubaoEventCode.SESSION_FAILED,
@@ -518,18 +638,22 @@ class DoubaoRealtimeClient:
         return None
 
     async def _attempt_reconnect(self, reason: str) -> None:
-        self._ws = None
-        self._session_ready = False
+        await self._close_socket_only()
         while not self._user_disconnected:
-            self._reconnect_attempt += 1
-            delay = self._backoff.delay_for_attempt(self._reconnect_attempt)
+            self._consecutive_reconnects += 1
+            delay = self._backoff.delay_for_attempt(self._consecutive_reconnects)
             if delay is None:
                 await self._queue.put(RealtimeSessionEvent(kind="error", text=f"Doubao reconnect exhausted: {reason}"))
                 await self._queue.put(RealtimeSessionEvent(kind="disconnected", reason=reason))
                 await self._queue.put(None)
                 return
             await self._queue.put(
-                RealtimeSessionEvent(kind="reconnecting", attempt=self._reconnect_attempt, delay_seconds=delay, reason=reason)
+                RealtimeSessionEvent(
+                    kind="reconnecting",
+                    attempt=self._consecutive_reconnects,
+                    delay_seconds=delay,
+                    reason=reason,
+                )
             )
             await asyncio.sleep(delay)
             if self._user_disconnected:

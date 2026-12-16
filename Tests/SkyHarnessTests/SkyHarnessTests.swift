@@ -835,4 +835,204 @@ struct SkyHarnessTests {
         #expect(decodedJSON["end"] as? Bool == false)
         #expect(decodedJSON["content"] as? String == "当前屏幕打开了抖音和 Safari。")
     }
+
+    // MARK: - Regression tests for the 00:11–00:17 live freeze (#14)
+
+    @Test("VoiceAudioPipeline survives concurrent enqueueOutputPCM24k + flushPlayback stress without deadlock and counts generations exactly")
+    func voiceAudioPipelineConcurrentFlushStress() {
+        let pipeline = VoiceAudioPipeline()
+        let pcm = Data(repeating: 0x10, count: 480) // 240 PCM16 samples @ 24kHz
+        let iterations = 600
+        let expectedFlushes = (0..<iterations).filter { $0 % 3 == 0 }.count
+        let startGeneration = pipeline.currentPlaybackGeneration
+
+        DispatchQueue.concurrentPerform(iterations: iterations) { i in
+            switch i % 3 {
+            case 0:
+                pipeline.flushPlayback()
+            case 1:
+                pipeline.enqueueOutputPCM24k(pcm)
+            default:
+                _ = pipeline.currentPendingPlaybackBuffers
+                _ = pipeline.currentPlaybackGeneration
+            }
+        }
+
+        // Every flush bumps the generation exactly once under the lock (no lost updates, no deadlock).
+        #expect(pipeline.currentPlaybackGeneration == startGeneration &+ UInt64(expectedFlushes))
+        // Engine never started: enqueue must not leak pending buffers that could wedge the echo gate.
+        #expect(pipeline.currentPendingPlaybackBuffers == 0)
+
+        pipeline.flushPlayback()
+        #expect(pipeline.currentPlaybackGeneration == startGeneration &+ UInt64(expectedFlushes + 1))
+        pipeline.stop() // no-op when not running; must not hang
+        #expect(pipeline.currentPendingPlaybackBuffers == 0)
+    }
+
+    @Test("LiveOutputSuppressionState keeps blind-reply suppression through barge-in while Worker runs and re-arms on steerWorker")
+    func liveOutputSuppressionStateTransitions() {
+        var state = LiveOutputSuppressionState()
+        #expect(state.isSuppressed == false)
+
+        // Casual chat never suppresses or flushes.
+        let greeting = DesktopVoiceIntentRouter.route(utterance: "早上好", isAwaitingConfirmation: false, isWorkerRunning: false)
+        #expect(state.applyRoutedIntent(greeting) == false)
+        #expect(state.isSuppressed == false)
+
+        // Dispatch: suppress + flush.
+        let dispatch = DesktopVoiceIntentRouter.route(utterance: "帮我打开谷歌吧。", isAwaitingConfirmation: false, isWorkerRunning: false)
+        #expect(dispatch == .dispatchWorker("帮我打开谷歌吧。"))
+        #expect(state.applyRoutedIntent(dispatch) == true)
+        #expect(state.isSuppressed == true)
+
+        // Barge-in while the Worker is still running must NOT leak Doubao blind replies.
+        state.handleInterrupted(isWorkerRunning: true)
+        #expect(state.isSuppressed == true)
+
+        // Mid-task steering re-arms suppression and requests a playback flush.
+        let steer = DesktopVoiceIntentRouter.route(utterance: "然后给我搜索。", isAwaitingConfirmation: false, isWorkerRunning: true)
+        #expect(steer == .steerWorker("然后给我搜索。"))
+        state.handleInterrupted(isWorkerRunning: false) // simulate a lost suppression
+        #expect(state.isSuppressed == false)
+        #expect(state.applyRoutedIntent(steer) == true)
+        #expect(state.isSuppressed == true)
+
+        // Confirmation answers do not change suppression or flush.
+        #expect(state.applyRoutedIntent(.confirm(true)) == false)
+        #expect(state.isSuppressed == true)
+
+        // Cancelling the Worker releases suppression without a flush request.
+        let cancel = DesktopVoiceIntentRouter.route(utterance: "停止任务", isAwaitingConfirmation: false, isWorkerRunning: true)
+        #expect(cancel == .cancelWorker)
+        #expect(state.applyRoutedIntent(cancel) == false)
+        #expect(state.isSuppressed == false)
+
+        // Once idle, barge-in resets and reset() always clears.
+        _ = state.applyRoutedIntent(.dispatchWorker("看看屏幕上写了什么"))
+        state.handleInterrupted(isWorkerRunning: false)
+        #expect(state.isSuppressed == false)
+        _ = state.applyRoutedIntent(.steerWorker("换一个"))
+        state.reset()
+        #expect(state.isSuppressed == false)
+    }
+
+    @Test("InputExecutor resolves Chinese localized app aliases (邮件 -> Mail, 谷歌 -> Google Chrome, 哔哩哔哩 -> Bilibili)")
+    func inputExecutorChineseAppAliasResolution() {
+        let mail = InputExecutor.candidateAppIdentifiers(for: "邮件")
+        #expect(mail.first == "邮件")
+        #expect(mail.contains("Mail"))
+        #expect(mail.contains("com.apple.mail"))
+
+        let google = InputExecutor.candidateAppIdentifiers(for: "谷歌")
+        #expect(google.contains("Google Chrome"))
+        #expect(google.contains("com.google.Chrome"))
+        #expect(InputExecutor.candidateAppIdentifiers(for: "谷歌浏览器").contains("Google Chrome"))
+
+        let bili = InputExecutor.candidateAppIdentifiers(for: "  哔哩哔哩 ")
+        #expect(bili.first == "哔哩哔哩")
+        #expect(bili.contains("Bilibili"))
+
+        // English names are matched case-insensitively and the original stays first.
+        let chrome = InputExecutor.candidateAppIdentifiers(for: "Chrome")
+        #expect(chrome.first == "Chrome")
+        #expect(chrome.contains("com.google.Chrome"))
+
+        #expect(InputExecutor.candidateAppIdentifiers(for: "系统设置").contains("com.apple.systempreferences"))
+        #expect(InputExecutor.candidateAppIdentifiers(for: "Notion") == ["Notion"])
+        #expect(InputExecutor.candidateAppIdentifiers(for: "   ").isEmpty)
+
+        // No duplicate candidates.
+        for name in ["邮件", "谷歌", "哔哩哔哩", "chrome", "抖音"] {
+            let list = InputExecutor.candidateAppIdentifiers(for: name)
+            #expect(Set(list).count == list.count)
+        }
+    }
+
+    @Test("DoubaoRealtimeClient only resets reconnect backoff on real dialog frames")
+    func doubaoReconnectBackoffResetsOnlyOnDialogFrames() async {
+        let client = DoubaoRealtimeClient()
+        func frame(_ event: DoubaoEventCode, _ json: String = "{}") -> DoubaoDecodedFrame {
+            DoubaoDecodedFrame(
+                messageType: DoubaoBinaryProtocol.msgTypeServerFull,
+                eventCode: event.rawValue,
+                payload: Data(json.utf8)
+            )
+        }
+
+        await client.simulateReconnectAttemptCount(3)
+        // Control/end frames from a dead-upstream session must NOT reset backoff.
+        await client.ingestServerFrame(frame(.chatEnded))
+        await client.ingestServerFrame(frame(.ttsEnded))
+        await client.ingestServerFrame(frame(.sessionStarted))
+        #expect(await client.currentConsecutiveReconnects() == 3)
+
+        await client.ingestServerFrame(frame(.chatResponse, #"{"content":"好的"}"#))
+        #expect(await client.currentConsecutiveReconnects() == 0)
+
+        await client.simulateReconnectAttemptCount(2)
+        await client.ingestServerFrame(frame(.asrInfo))
+        #expect(await client.currentConsecutiveReconnects() == 0)
+
+        await client.simulateReconnectAttemptCount(4)
+        await client.ingestServerFrame(frame(.asrResponse, #"{"results":[{"text":"你好","is_interim":true}]}"#))
+        #expect(await client.currentConsecutiveReconnects() == 0)
+
+        await client.simulateReconnectAttemptCount(5)
+        let audio = DoubaoDecodedFrame(
+            messageType: DoubaoBinaryProtocol.msgTypeServerAudio,
+            eventCode: DoubaoEventCode.ttsResponse.rawValue,
+            payload: Data([0x01, 0x02, 0x03, 0x04])
+        )
+        await client.ingestServerFrame(audio)
+        #expect(await client.currentConsecutiveReconnects() == 0)
+
+        // Session-terminating frames request a reconnect instead of silently wedging.
+        let reason = await client.ingestServerFrame(frame(.sessionFailed, #"{"error":"DialogAudioIdleTimeoutError"}"#))
+        #expect(reason?.contains("Session closed") == true)
+    }
+
+    @Test("DoubaoRealtimeClient retains lastDirectTTSText across trailing prior-turn chatEnded/ttsEnded and dedupes echoes")
+    func doubaoDirectTTSGuardRetention() async {
+        let client = DoubaoRealtimeClient()
+        func frame(_ event: DoubaoEventCode, _ json: String = "{}") -> DoubaoDecodedFrame {
+            DoubaoDecodedFrame(
+                messageType: DoubaoBinaryProtocol.msgTypeServerFull,
+                eventCode: event.rawValue,
+                payload: Data(json.utf8)
+            )
+        }
+        let spoken = "已经帮你打开谷歌啦。"
+
+        await client.recordDirectTTSText("  \(spoken)  ")
+        #expect(await client.currentLastDirectTTSText() == spoken)
+
+        // Trailing end frames from the superseded blind-reply turn must not wipe the guard.
+        await client.ingestServerFrame(frame(.chatEnded))
+        await client.ingestServerFrame(frame(.ttsEnded))
+        #expect(await client.currentLastDirectTTSText() == spoken)
+
+        // Server echo of our ChatTTSText text is suppressed; unrelated text still flows.
+        await client.ingestServerFrame(frame(.chatResponse, #"{"content":"已经帮你打开谷歌啦"}"#))
+        await client.ingestServerFrame(frame(.chatResponse, #"{"content":"还有什么需要吗？"}"#))
+        var iterator = client.events.makeAsyncIterator()
+        let firstEvent = await iterator.next()
+        if case .outputTranscript(let text, let isFinal) = firstEvent {
+            #expect(text == "还有什么需要吗？")
+            #expect(isFinal == false)
+        } else {
+            Issue.record("Expected first emitted event to be the non-echo outputTranscript, got \(String(describing: firstEvent))")
+        }
+
+        // Our own ChatTTSText sentence starts, then its ttsEnded releases the guard.
+        await client.ingestServerFrame(frame(.ttsSentenceStart, #"{"tts_type":"chat_tts_text","text":"已经帮你打开谷歌啦。"}"#))
+        #expect(await client.currentLastDirectTTSText() == spoken)
+        await client.ingestServerFrame(frame(.ttsEnded))
+        #expect(await client.currentLastDirectTTSText() == "")
+
+        // A fresh user barge-in (ASRInfo) always clears a pending guard.
+        await client.recordDirectTTSText("你想打开哪个软件？")
+        #expect(await client.currentLastDirectTTSText() == "你想打开哪个软件？")
+        await client.ingestServerFrame(frame(.asrInfo))
+        #expect(await client.currentLastDirectTTSText() == "")
+    }
 }

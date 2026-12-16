@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 from pathlib import Path
@@ -621,5 +622,274 @@ def test_doubao_start_session_screen_guard_and_chat_tts_text_framing() -> None:
         "end": False,
         "content": "当前屏幕打开了抖音和 Safari。",
     }
+
+
+# MARK: - Regression tests for the 00:11–00:17 live freeze (#14)
+
+
+class _FakeWebSocket:
+    def __init__(self) -> None:
+        self.sent: list[bytes] = []
+        self.closed = 0
+
+    async def send(self, data: bytes) -> None:
+        self.sent.append(data)
+
+    async def close(self) -> None:
+        self.closed += 1
+
+
+class _FakeAudio:
+    def __init__(self) -> None:
+        self.flush_count = 0
+        self.enqueued: list[bytes] = []
+
+    def flush_playback(self) -> None:
+        self.flush_count += 1
+
+    def enqueue_output_pcm24k(self, pcm16_data: bytes, generation: int | None = None) -> None:
+        self.enqueued.append(pcm16_data)
+
+
+class _FakeSteerRunner:
+    def __init__(self) -> None:
+        self.steered: list[str] = []
+
+    async def steer(self, instruction: str) -> None:
+        self.steered.append(instruction)
+
+
+def _make_bare_orchestrator():  # type: ignore[no-untyped-def]
+    """Builds a `SkyWindowsOrchestrator` without touching sounddevice / UIA / hotkey hooks."""
+    from types import SimpleNamespace
+
+    from skyharness_win.app.orchestrator import SkyWindowsOrchestrator
+    from skyharness_win.core.models import LiveSessionState
+    from skyharness_win.vision.adaptive_filter import FrameRefreshSignal
+
+    orch = object.__new__(SkyWindowsOrchestrator)
+    logs: list[str] = []
+    orch.callbacks = SimpleNamespace(
+        on_log=logs.append,
+        on_hud_update=lambda *_a: None,
+        on_clear_annotations=lambda: None,
+    )
+    orch.config = SkyConfig()
+    orch.audio = _FakeAudio()
+    orch.worker_runner = _FakeSteerRunner()
+    orch.frame_refresh_signal = FrameRefreshSignal()
+    orch.trace_recorder = None
+    orch.is_live_active = True
+    orch.is_worker_running = False
+    orch._state = LiveSessionState.LISTENING
+    orch._pending_confirm_future = None
+    orch._suppress_live_output = False
+    orch._pending_ai_transcript = ""
+    orch._last_voice_activity = 0.0
+    return orch, logs
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_barge_in_and_steer_preserve_blind_reply_suppression_while_worker_runs() -> None:
+    from types import SimpleNamespace
+
+    from skyharness_win.core.models import RealtimeSessionEvent
+
+    orch, _logs = _make_bare_orchestrator()
+    audio: _FakeAudio = orch.audio
+    runner: _FakeSteerRunner = orch.worker_runner
+    doubao_like_client = SimpleNamespace(supports_native_vision=False)
+
+    # Worker running + suppression active: barge-in (`interrupted`) must NOT re-enable blind replies.
+    orch.is_worker_running = True
+    orch._suppress_live_output = True
+    await orch._handle_live_event(RealtimeSessionEvent(kind="interrupted"), doubao_like_client)
+    assert orch._suppress_live_output is True
+    assert orch._suppress_live_model_output is True
+    assert audio.flush_count == 1
+
+    # While suppressed, Doubao's blind audio + transcript chunks are dropped.
+    await orch._handle_live_event(
+        RealtimeSessionEvent(kind="audioOutputPCM", audio_pcm=b"\x01\x02\x03\x04"), doubao_like_client
+    )
+    await orch._handle_live_event(
+        RealtimeSessionEvent(kind="outputTranscript", text="《间谍教室 第二季》", is_final=False),
+        doubao_like_client,
+    )
+    assert audio.enqueued == []
+    assert orch._pending_ai_transcript == ""
+
+    # Even if suppression was somehow lost, a mid-task steer re-enables it and flushes playback.
+    orch._suppress_live_output = False
+    orch._pending_ai_transcript = "半句盲答"
+    await orch._handle_live_event(
+        RealtimeSessionEvent(kind="inputTranscript", text="日本新番，日本新番。", is_final=True),
+        doubao_like_client,
+    )
+    assert runner.steered == ["日本新番，日本新番。"]
+    assert orch._suppress_live_output is True
+    assert orch._pending_ai_transcript == ""
+    assert audio.flush_count == 2
+
+    # Once the Worker is idle, barge-in resets suppression so normal chat resumes.
+    orch.is_worker_running = False
+    await orch._handle_live_event(RealtimeSessionEvent(kind="interrupted"), doubao_like_client)
+    assert orch._suppress_live_output is False
+    assert audio.flush_count == 3
+
+    await orch._handle_live_event(
+        RealtimeSessionEvent(kind="audioOutputPCM", audio_pcm=b"\x05\x06"), doubao_like_client
+    )
+    assert audio.enqueued == [b"\x05\x06"]
+
+
+@pytest.mark.asyncio
+async def test_doubao_reconnect_never_cancels_own_receive_task_and_backs_off() -> None:
+    from skyharness_win.core.models import RealtimeSessionEvent
+    from skyharness_win.live.doubao_realtime import (
+        DoubaoBinaryProtocol,
+        DoubaoDecodedFrame,
+        DoubaoEventCode,
+        DoubaoRealtimeClient,
+    )
+
+    client = DoubaoRealtimeClient(
+        backoff_policy=ReconnectBackoffPolicy(max_attempts=4, base_delay_seconds=0.0, max_delay_seconds=0.0)
+    )
+    old_ws = _FakeWebSocket()
+    client._ws = old_ws
+    client._session_ready = True
+    handshake_calls: list[bool] = []
+
+    async def _fake_handshake() -> None:
+        current = asyncio.current_task()
+        assert current is not None
+        # The reconnect must run inside the receive task without having cancelled it.
+        handshake_calls.append(current.cancelling() == 0 if hasattr(current, "cancelling") else True)
+        if len(handshake_calls) == 1:
+            raise RuntimeError("Network temporarily unreachable")
+        client._ws = _FakeWebSocket()
+        client._session_ready = True
+
+    client._open_socket_and_handshake = _fake_handshake  # type: ignore[method-assign]
+
+    async def _receive_loop_like() -> None:
+        await client._attempt_reconnect("Session closed (DialogAudioIdleTimeoutError)")
+
+    task = asyncio.create_task(_receive_loop_like())
+    client._recv_task = task
+    await asyncio.wait_for(task, timeout=2.0)
+
+    assert not task.cancelled()
+    assert task.exception() is None
+    assert client._recv_task is task  # `_close_socket_only` must not cancel/clear the receive task
+    assert old_ws.closed == 1
+    assert handshake_calls == [True, True]
+    # A successful handshake alone must NOT reset the counter (only real dialog frames do).
+    assert client._consecutive_reconnects == 2
+
+    events: list[RealtimeSessionEvent] = []
+    while not client._queue.empty():
+        item = client._queue.get_nowait()
+        if item is not None:
+            events.append(item)
+    assert [e.attempt for e in events if e.kind == "reconnecting"] == [1, 2]
+    assert not any(e.kind == "disconnected" for e in events)
+
+    # Real downstream dialog frames reset the backoff counter.
+    await client._handle_frame(
+        DoubaoDecodedFrame(
+            message_type=DoubaoBinaryProtocol.MSG_SERVER_FULL,
+            event_code=DoubaoEventCode.CHAT_RESPONSE,
+            payload='{"content":"好的"}'.encode("utf-8"),
+        )
+    )
+    assert client._consecutive_reconnects == 0
+
+
+@pytest.mark.asyncio
+async def test_doubao_direct_tts_guard_survives_trailing_prior_turn_end_frames() -> None:
+    from skyharness_win.live.doubao_realtime import (
+        DoubaoBinaryProtocol,
+        DoubaoDecodedFrame,
+        DoubaoEventCode,
+        DoubaoRealtimeClient,
+    )
+
+    def _frame(event: int, payload: bytes = b"{}") -> DoubaoDecodedFrame:
+        return DoubaoDecodedFrame(
+            message_type=DoubaoBinaryProtocol.MSG_SERVER_FULL,
+            event_code=event,
+            payload=payload,
+        )
+
+    def _drain(c: DoubaoRealtimeClient) -> list[tuple[str, str | None]]:
+        out: list[tuple[str, str | None]] = []
+        while not c._queue.empty():
+            item = c._queue.get_nowait()
+            if item is not None:
+                out.append((item.kind, item.text))
+        return out
+
+    client = DoubaoRealtimeClient()
+    ws = _FakeWebSocket()
+    client._ws = ws
+    client._session_ready = True
+    client._server_tts_in_progress = True  # a prior (blind) LLM turn is still speaking
+
+    spoken = "已经帮你打开谷歌啦。"
+    await client.speak_assistant_text(spoken)
+
+    # ChatTTSText (500) start + end frames
+    assert len(ws.sent) == 2
+    start_frame = DoubaoBinaryProtocol.decode_server_frame(ws.sent[0])
+    end_frame = DoubaoBinaryProtocol.decode_server_frame(ws.sent[1])
+    assert start_frame is not None and end_frame is not None
+    assert start_frame.event_code == DoubaoEventCode.CHAT_TTS_TEXT
+    assert end_frame.event_code == DoubaoEventCode.CHAT_TTS_TEXT
+    assert json.loads(start_frame.payload) == {"start": True, "end": False, "content": spoken}
+    assert json.loads(end_frame.payload) == {"start": False, "end": True, "content": ""}
+    assert _drain(client) == [("outputTranscript", spoken)]
+    assert client._last_direct_tts_text == spoken
+
+    # Trailing prior-turn CHAT_ENDED (559) + TTS_ENDED (359) must NOT wipe the direct-TTS guard.
+    await client._handle_frame(_frame(DoubaoEventCode.CHAT_ENDED))
+    await client._handle_frame(_frame(DoubaoEventCode.TTS_ENDED))
+    assert client._last_direct_tts_text == spoken
+
+    # Server echo of the direct text is deduplicated (no duplicate subtitle).
+    await client._handle_frame(
+        _frame(DoubaoEventCode.CHAT_RESPONSE, json.dumps({"content": "已经帮你打开谷歌啦"}, ensure_ascii=False).encode("utf-8"))
+    )
+    assert [k for k, _ in _drain(client)] == ["turnCompleted", "turnCompleted"]
+
+    # Our ChatTTSText sentence starts, then ends -> guard is released.
+    await client._handle_frame(
+        _frame(
+            DoubaoEventCode.TTS_SENTENCE_START,
+            json.dumps({"tts_type": "chat_tts_text", "text": spoken}, ensure_ascii=False).encode("utf-8"),
+        )
+    )
+    assert client._last_direct_tts_text == spoken
+    await client._handle_frame(_frame(DoubaoEventCode.TTS_ENDED))
+    assert client._last_direct_tts_text == ""
+
+    # Subsequent unrelated LLM replies flow through normally again.
+    _drain(client)
+    await client._handle_frame(
+        _frame(DoubaoEventCode.CHAT_RESPONSE, json.dumps({"content": "还有什么需要吗？"}, ensure_ascii=False).encode("utf-8"))
+    )
+    assert _drain(client) == [("outputTranscript", "还有什么需要吗？")]
+
+
+def test_windows_chinese_app_alias_resolution() -> None:
+    from skyharness_win.control.win32_input import Win32InputExecutor
+
+    assert Win32InputExecutor.resolve_app_target("谷歌") == "chrome"
+    assert Win32InputExecutor.resolve_app_target(" 谷歌浏览器 ") == "chrome"
+    assert Win32InputExecutor.resolve_app_target("邮件") == "outlookmail:"
+    assert Win32InputExecutor.resolve_app_target("设置") == "ms-settings:"
+    assert Win32InputExecutor.resolve_app_target("Edge") == "msedge"
+    assert Win32InputExecutor.resolve_app_target("Notion") == "Notion"
 
 

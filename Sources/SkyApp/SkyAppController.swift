@@ -124,7 +124,7 @@ public final class SkyAppController: ObservableObject {
     private let captureService = ScreenCaptureService()
     private let frameRefreshSignal = FrameRefreshSignal()
     private let configStore = ConfigurationStore()
-    private let axInspector = AccessibilityInspector()
+    private nonisolated let axInspector = AccessibilityInspector()
     private let safetyEngine = SafetyPolicyEngine()
     private let credentialStore = KeychainCredentialStore()
     private let audioPipeline = VoiceAudioPipeline()
@@ -148,7 +148,11 @@ public final class SkyAppController: ObservableObject {
     private var workspaceAppObserver: NSObjectProtocol?
     private var idleWatchdogTask: Task<Void, Never>?
     private var lastVoiceActivityAt = Date()
-    private var suppressLiveModelOutput = false
+    private var liveOutputSuppression = LiveOutputSuppressionState()
+    private var suppressLiveModelOutput: Bool {
+        get { liveOutputSuppression.isSuppressed }
+        set { liveOutputSuppression = LiveOutputSuppressionState(isSuppressed: newValue) }
+    }
     private var latestGeometry: DisplayGeometry
     private var confirmationContinuation: CheckedContinuation<Bool, Never>?
     private var pendingUserTranscript: String = ""
@@ -531,14 +535,16 @@ public final class SkyAppController: ObservableObject {
         let resolvedSnapshot: AXWindowSnapshot?
         if isFrontmostExcluded {
             resolvedSnapshot = nil
-        } else {
-            let candidate = axSnapshot ?? axInspector.captureFrontmostWindow(displayGeometry: latestGeometry)
-            if let snapshotBundle = candidate?.bundleIdentifier?.lowercased(),
+        } else if let candidate = axSnapshot {
+            if let snapshotBundle = candidate.bundleIdentifier?.lowercased(),
                excludedBundleIDs.contains(snapshotBundle) {
                 resolvedSnapshot = nil
             } else {
                 resolvedSnapshot = candidate
             }
+        } else {
+            // Never perform synchronous cross-process AX IPC walks on `@MainActor`.
+            resolvedSnapshot = nil
         }
 
         var visibleLabels: [String] = []
@@ -677,10 +683,13 @@ public final class SkyAppController: ObservableObject {
             }
 
         case .interrupted:
-            suppressLiveModelOutput = false
-            flushTranscriptBuffers(userOnly: false)
+            liveOutputSuppression.handleInterrupted(isWorkerRunning: isWorkerRunning)
+            flushTranscriptBuffers(userOnly: isWorkerRunning)
+            if isWorkerRunning {
+                pendingAITranscript = ""
+            }
             audioPipeline.flushPlayback()
-            hudController.viewModel.sessionState = .listening
+            hudController.viewModel.sessionState = isWorkerRunning ? .runningWorkerTask : .listening
             hudController.viewModel.subtitle = t(.hudInterrupted)
             await frameRefreshSignal.requestImmediateFrame()
             appendLog("Voice barge-in detected; flushed audio playback.")
@@ -708,6 +717,10 @@ public final class SkyAppController: ObservableObject {
             isAwaitingConfirmation: activeConfirmation != nil,
             isWorkerRunning: isWorkerRunning
         )
+        if liveOutputSuppression.applyRoutedIntent(intent) {
+            pendingAITranscript = ""
+            audioPipeline.flushPlayback()
+        }
         switch intent {
         case .none:
             break
@@ -719,9 +732,6 @@ public final class SkyAppController: ObservableObject {
             await workerRunner.steer(note)
             appendLog("Steered active worker task from voice: \(note)")
         case .dispatchWorker(let goal):
-            suppressLiveModelOutput = true
-            pendingAITranscript = ""
-            audioPipeline.flushPlayback()
             startWorkerTask(goal: goal, notifyClient: notifyClient)
         }
     }
@@ -798,7 +808,11 @@ public final class SkyAppController: ObservableObject {
             return "{\"status\":\"annotated\"}"
         }
 
-        let focused = axInspector.focusedElement(displayGeometry: latestGeometry)
+        let geom = latestGeometry
+        let inspector = axInspector
+        let focused = await Task.detached(priority: .userInitiated) {
+            inspector.focusedElement(displayGeometry: geom)
+        }.value
         let activeBundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
         let context = SafetyEvaluationContext(
             mode: config.operatingMode,
@@ -918,9 +932,7 @@ public final class SkyAppController: ObservableObject {
                         self.overlayController.attach(to: geometry)
                     }
                 }
-                let ax = await MainActor.run {
-                    self.axInspector.captureFrontmostWindow(displayGeometry: geometry)
-                }
+                let ax = self.axInspector.captureFrontmostWindow(displayGeometry: geometry)
                 let desktopDigest = await MainActor.run {
                     self.buildLiveDesktopDigest(axSnapshot: ax)
                 }
@@ -949,18 +961,27 @@ public final class SkyAppController: ObservableObject {
             },
             safetyContext: { [weak self] targetElement, intent in
                 guard let self else { return SafetyEvaluationContext(mode: .guide) }
-                return await MainActor.run {
-                    SafetyEvaluationContext(
-                        mode: self.config.operatingMode,
-                        dryRun: self.config.dryRun,
-                        emergencyStopped: self.emergencyStopped,
-                        humanTakeoverActive: self.humanTakeoverActive,
-                        targetElement: targetElement,
-                        focusedElement: self.axInspector.focusedElement(displayGeometry: self.latestGeometry),
-                        activeAppBundleID: NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
-                        spokenIntent: intent
+                let (mode, dryRun, stopped, takeover, geometry) = await MainActor.run {
+                    (
+                        self.config.operatingMode,
+                        self.config.dryRun,
+                        self.emergencyStopped,
+                        self.humanTakeoverActive,
+                        self.latestGeometry
                     )
                 }
+                let focused = self.axInspector.focusedElement(displayGeometry: geometry)
+                let activeBundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+                return SafetyEvaluationContext(
+                    mode: mode,
+                    dryRun: dryRun,
+                    emergencyStopped: stopped,
+                    humanTakeoverActive: takeover,
+                    targetElement: targetElement,
+                    focusedElement: focused,
+                    activeAppBundleID: activeBundle,
+                    spokenIntent: intent
+                )
             },
             requestConfirmation: { [weak self] action, reason, category in
                 guard let self else { return false }
@@ -1062,6 +1083,8 @@ public final class SkyAppController: ObservableObject {
                 )
                 self.hudController.viewModel.subtitle = reason
             }
+            self.audioPipeline.flushPlayback()
+            self.pendingAITranscript = ""
             self.suppressLiveModelOutput = false
             self.appendLog(summaryText)
             if self.isLiveSessionActive {
@@ -1283,26 +1306,33 @@ public final class SkyAppController: ObservableObject {
     }
 
     public func runAXInspectionDemo() {
-        let started = Date()
-        guard let snapshot = axInspector.captureFrontmostWindow(displayGeometry: latestGeometry) else {
-            lastAXSummary = resolvedLanguage == .zhHans
-                ? "需要授予辅助功能权限或存在前台窗口。"
-                : "Accessibility permission required or no frontmost window."
-            activeErrorBanner = lastAXSummary
-            appendTimeline(.error, title: t(.diagAX), detail: lastAXSummary)
-            appendLog(lastAXSummary)
-            return
-        }
-        let latencyMs = Int(Date().timeIntervalSince(started) * 1000)
-        lastAXSummary = "\(snapshot.appName) — \"\(snapshot.windowTitle ?? "Untitled")\" • \(snapshot.totalNodeCount) AX nodes • \(latencyMs)ms"
-        appendTimeline(.action, title: t(.diagAX), detail: lastAXSummary, latencyMs: latencyMs)
-        appendLog("AX captured: \(lastAXSummary)")
-        if let recorder = traceRecorder {
-            Task {
+        let geom = latestGeometry
+        let inspector = axInspector
+        Task { [weak self] in
+            let started = Date()
+            let snapshot = await Task.detached(priority: .userInitiated) {
+                inspector.captureFrontmostWindow(displayGeometry: geom)
+            }.value
+            guard let self else { return }
+            guard let snapshot else {
+                self.lastAXSummary = self.resolvedLanguage == .zhHans
+                    ? "需要授予辅助功能权限或存在前台窗口。"
+                    : "Accessibility permission required or no frontmost window."
+                self.activeErrorBanner = self.lastAXSummary
+                self.appendTimeline(.error, title: self.t(.diagAX), detail: self.lastAXSummary)
+                self.appendLog(self.lastAXSummary)
+                return
+            }
+            let latencyMs = Int(Date().timeIntervalSince(started) * 1000)
+            let summary = "\(snapshot.appName) — \"\(snapshot.windowTitle ?? "Untitled")\" • \(snapshot.totalNodeCount) AX nodes • \(latencyMs)ms"
+            self.lastAXSummary = summary
+            self.appendTimeline(.action, title: self.t(.diagAX), detail: summary, latencyMs: latencyMs)
+            self.appendLog("AX captured: \(summary)")
+            if let recorder = self.traceRecorder {
                 let fileName = try? await recorder.saveAXSnapshot(snapshot)
                 _ = try? await recorder.record(
                     kind: .axCaptured,
-                    summary: lastAXSummary,
+                    summary: summary,
                     latencyMs: latencyMs,
                     snapshotFileName: fileName
                 )

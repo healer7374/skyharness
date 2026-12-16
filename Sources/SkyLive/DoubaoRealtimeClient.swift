@@ -334,6 +334,7 @@ public actor DoubaoRealtimeClient: RealtimeSessionProvider {
     private let backoffPolicy: ReconnectBackoffPolicy
     private let continuation: AsyncStream<RealtimeSessionEvent>.Continuation
 
+    private var urlSession: URLSession?
     private var webSocketTask: URLSessionWebSocketTask?
     private var receiveTask: Task<Void, Never>?
     private var pingTask: Task<Void, Never>?
@@ -347,6 +348,8 @@ public actor DoubaoRealtimeClient: RealtimeSessionProvider {
     private var latestASRUtterance: String = ""
     private var asrEmittedFinalForTurn: Bool = false
     private var lastDirectTTSText: String = ""
+    private var directTTSSentAt: CFAbsoluteTime = 0
+    private var directTTSPlaybackStarted: Bool = false
 
     public init(
         endpoint: ProviderEndpointConfig = ProviderEndpointConfig(
@@ -369,6 +372,30 @@ public actor DoubaoRealtimeClient: RealtimeSessionProvider {
         self.continuation = captured
     }
 
+    public func currentConsecutiveReconnects() -> Int {
+        consecutiveReconnects
+    }
+
+    public func currentLastDirectTTSText() -> String {
+        lastDirectTTSText
+    }
+
+    public func simulateReconnectAttemptCount(_ count: Int) {
+        consecutiveReconnects = max(0, count)
+    }
+
+    public func recordDirectTTSText(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        lastDirectTTSText = trimmed
+        directTTSSentAt = CFAbsoluteTimeGetCurrent()
+        directTTSPlaybackStarted = false
+    }
+
+    @discardableResult
+    public func ingestServerFrame(_ frame: DoubaoDecodedFrame) -> String? {
+        handleDecodedFrame(frame)
+    }
+
     public func connect(systemInstruction: String) async throws {
         let appID = (endpoint.appID ?? ProcessInfo.processInfo.environment["VOLC_SPEECH_APP_ID"] ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -379,19 +406,21 @@ public actor DoubaoRealtimeClient: RealtimeSessionProvider {
             throw DoubaoRealtimeError.missingAccessToken
         }
 
+        receiveTask?.cancel()
+        receiveTask = nil
+        closeSocketOnly(cancelCode: .goingAway)
+
         self.activeSystemInstruction = systemInstruction
         self.activeAppID = appID
         self.activeAccessToken = token
         self.userInitiatedDisconnect = false
         self.consecutiveReconnects = 0
-        try await openSocketAndHandshake()
+        _ = try await openSocketAndHandshake(spawnReceiveTask: true)
     }
 
     public func disconnect() async {
         userInitiatedDisconnect = true
         isSessionReady = false
-        pingTask?.cancel()
-        pingTask = nil
         if let ws = webSocketTask {
             let finishSession = DoubaoBinaryProtocol.encodeClientFullRequest(
                 event: .finishSession,
@@ -403,9 +432,22 @@ public actor DoubaoRealtimeClient: RealtimeSessionProvider {
         }
         receiveTask?.cancel()
         receiveTask = nil
-        webSocketTask?.cancel(with: .normalClosure, reason: nil)
-        webSocketTask = nil
+        closeSocketOnly(cancelCode: .normalClosure)
         continuation.yield(.disconnected(reason: "Client disconnected"))
+    }
+
+    /// Tears down only the current WebSocket, ping timer, and backing `URLSession` without
+    /// cancelling `receiveTask`, so reconnects triggered inside `receiveLoop` never self-cancel.
+    private func closeSocketOnly(cancelCode: URLSessionWebSocketTask.CloseCode = .goingAway) {
+        isSessionReady = false
+        pingTask?.cancel()
+        pingTask = nil
+        webSocketTask?.cancel(with: cancelCode, reason: nil)
+        webSocketTask = nil
+        urlSession?.finishTasksAndInvalidate()
+        urlSession = nil
+        lastDirectTTSText = ""
+        directTTSPlaybackStarted = false
     }
 
     public func sendAudioPCM(_ pcm16Data: Data) async throws {
@@ -437,7 +479,7 @@ public actor DoubaoRealtimeClient: RealtimeSessionProvider {
     public func speakAssistantText(_ text: String) async throws {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let ws = webSocketTask, isSessionReady, !trimmed.isEmpty else { return }
-        lastDirectTTSText = trimmed
+        recordDirectTTSText(trimmed)
         let startPayload = try JSONSerialization.data(withJSONObject: [
             "start": true,
             "end": false,
@@ -473,15 +515,12 @@ public actor DoubaoRealtimeClient: RealtimeSessionProvider {
 
     // MARK: - Handshake & Receive Loop
 
-    private func openSocketAndHandshake() async throws {
-        receiveTask?.cancel()
-        pingTask?.cancel()
-        webSocketTask?.cancel(with: .goingAway, reason: nil)
-        isSessionReady = false
+    @discardableResult
+    private func openSocketAndHandshake(spawnReceiveTask: Bool) async throws -> URLSessionWebSocketTask {
+        closeSocketOnly(cancelCode: .goingAway)
         sessionID = UUID().uuidString
         latestASRUtterance = ""
         asrEmittedFinalForTurn = false
-        lastDirectTTSText = ""
 
         let rawURL = (endpoint.baseURL?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
             ?? ProviderEndpointConfig.defaultDoubaoRealtimeURL
@@ -520,6 +559,7 @@ public actor DoubaoRealtimeClient: RealtimeSessionProvider {
             "X-Api-Resource-Id": resourceID,
         ])
 
+        var connectedSession: URLSession?
         var connectedTask: URLSessionWebSocketTask?
         var lastError: Error?
 
@@ -533,6 +573,7 @@ public actor DoubaoRealtimeClient: RealtimeSessionProvider {
 
             let session = URLSession(configuration: .default)
             let task = session.webSocketTask(with: request)
+            self.urlSession = session
             self.webSocketTask = task
             task.resume()
 
@@ -549,10 +590,14 @@ public actor DoubaoRealtimeClient: RealtimeSessionProvider {
                     let detail = String(data: connFrame.payload, encoding: .utf8) ?? "code=\(connFrame.errorCode ?? 0)"
                     throw DoubaoRealtimeError.handshakeFailed(detail)
                 }
+                connectedSession = session
                 connectedTask = task
                 break
             } catch {
                 task.cancel(with: .goingAway, reason: nil)
+                session.finishTasksAndInvalidate()
+                if self.webSocketTask === task { self.webSocketTask = nil }
+                if self.urlSession === session { self.urlSession = nil }
                 if let http = task.response as? HTTPURLResponse {
                     let apiStatus = http.value(forHTTPHeaderField: "X-Api-Status-Code") ?? ""
                     let apiMsg = http.value(forHTTPHeaderField: "X-Api-Message") ?? ""
@@ -572,29 +617,37 @@ public actor DoubaoRealtimeClient: RealtimeSessionProvider {
             }
         }
 
-        guard let task = connectedTask else {
+        guard let task = connectedTask, let session = connectedSession else {
             throw lastError ?? DoubaoRealtimeError.handshakeFailed("无法连接豆包实时语音服务端。")
         }
 
         // Step 2: StartSession (event=100) -> expect SessionStarted (event=150)
-        let startSessionPayload = try buildStartSessionPayload(systemInstruction: activeSystemInstruction)
-        let startSessionFrame = DoubaoBinaryProtocol.encodeClientFullRequest(
-            event: .startSession,
-            sessionID: sessionID,
-            payloadData: startSessionPayload
-        )
-        try await task.send(.data(startSessionFrame))
-        let sessReply = try await receiveBinaryData(from: task)
-        guard let sessFrame = DoubaoBinaryProtocol.decodeServerFrame(sessReply) else {
-            throw DoubaoRealtimeError.handshakeFailed("无法解析 StartSession 响应帧。")
-        }
-        if sessFrame.messageType == DoubaoBinaryProtocol.msgTypeServerError || sessFrame.eventCode == DoubaoEventCode.sessionFailed.rawValue {
-            let detail = String(data: sessFrame.payload, encoding: .utf8) ?? "code=\(sessFrame.errorCode ?? 0)"
-            throw DoubaoRealtimeError.handshakeFailed(detail)
+        do {
+            let startSessionPayload = try buildStartSessionPayload(systemInstruction: activeSystemInstruction)
+            let startSessionFrame = DoubaoBinaryProtocol.encodeClientFullRequest(
+                event: .startSession,
+                sessionID: sessionID,
+                payloadData: startSessionPayload
+            )
+            try await task.send(.data(startSessionFrame))
+            let sessReply = try await receiveBinaryData(from: task)
+            guard let sessFrame = DoubaoBinaryProtocol.decodeServerFrame(sessReply) else {
+                throw DoubaoRealtimeError.handshakeFailed("无法解析 StartSession 响应帧。")
+            }
+            if sessFrame.messageType == DoubaoBinaryProtocol.msgTypeServerError
+                || sessFrame.eventCode == DoubaoEventCode.sessionFailed.rawValue {
+                let detail = String(data: sessFrame.payload, encoding: .utf8) ?? "code=\(sessFrame.errorCode ?? 0)"
+                throw DoubaoRealtimeError.handshakeFailed(detail)
+            }
+        } catch {
+            task.cancel(with: .goingAway, reason: nil)
+            session.finishTasksAndInvalidate()
+            if self.webSocketTask === task { self.webSocketTask = nil }
+            if self.urlSession === session { self.urlSession = nil }
+            throw error
         }
 
         isSessionReady = true
-        consecutiveReconnects = 0
         continuation.yield(.connected)
         pingTask = Task { [weak task] in
             while !Task.isCancelled {
@@ -603,9 +656,12 @@ public actor DoubaoRealtimeClient: RealtimeSessionProvider {
                 task.sendPing { _ in }
             }
         }
-        receiveTask = Task { [weak self] in
-            await self?.receiveLoop(for: task)
+        if spawnReceiveTask {
+            receiveTask = Task { [weak self] in
+                await self?.receiveLoop(initialTask: task)
+            }
         }
+        return task
     }
 
     private func receiveBinaryData(from task: URLSessionWebSocketTask) async throws -> Data {
@@ -617,27 +673,32 @@ public actor DoubaoRealtimeClient: RealtimeSessionProvider {
         }
     }
 
-    private func receiveLoop(for task: URLSessionWebSocketTask) async {
-        while !Task.isCancelled {
+    private func receiveLoop(initialTask: URLSessionWebSocketTask) async {
+        var currentTask = initialTask
+        while !Task.isCancelled && !userInitiatedDisconnect {
             do {
-                let raw = try await receiveBinaryData(from: task)
+                let raw = try await receiveBinaryData(from: currentTask)
                 guard let frame = DoubaoBinaryProtocol.decodeServerFrame(raw) else { continue }
                 if let reconnectReason = handleDecodedFrame(frame) {
-                    if !Task.isCancelled && !userInitiatedDisconnect {
-                        await attemptReconnect(reason: reconnectReason)
+                    guard !Task.isCancelled && !userInitiatedDisconnect,
+                          let newTask = await attemptReconnect(reason: reconnectReason) else {
+                        return
                     }
-                    return
+                    currentTask = newTask
                 }
             } catch {
                 if Task.isCancelled || userInitiatedDisconnect { return }
                 let msg = error.localizedDescription
                 if ReconnectBackoffPolicy.isNonRetryableError(msg) {
+                    closeSocketOnly(cancelCode: .goingAway)
                     continuation.yield(.error("豆包语音鉴权失败: \(msg)"))
                     continuation.yield(.disconnected(reason: msg))
                     return
                 }
-                await attemptReconnect(reason: msg)
-                return
+                guard let newTask = await attemptReconnect(reason: msg) else {
+                    return
+                }
+                currentTask = newTask
             }
         }
     }
@@ -658,6 +719,7 @@ public actor DoubaoRealtimeClient: RealtimeSessionProvider {
 
         if frame.messageType == DoubaoBinaryProtocol.msgTypeServerAudio || event == .ttsResponse {
             if !frame.payload.isEmpty {
+                consecutiveReconnects = 0
                 continuation.yield(.audioOutputPCM(frame.payload))
             }
             return nil
@@ -667,11 +729,15 @@ public actor DoubaoRealtimeClient: RealtimeSessionProvider {
 
         switch event {
         case .asrInfo:
+            consecutiveReconnects = 0
             latestASRUtterance = ""
             asrEmittedFinalForTurn = false
+            lastDirectTTSText = ""
+            directTTSPlaybackStarted = false
             continuation.yield(.interrupted)
 
         case .asrResponse:
+            consecutiveReconnects = 0
             if let root = try? JSONSerialization.jsonObject(with: frame.payload) as? [String: Any],
                let results = root["results"] as? [[String: Any]],
                let first = results.first,
@@ -695,17 +761,49 @@ public actor DoubaoRealtimeClient: RealtimeSessionProvider {
             latestASRUtterance = ""
             asrEmittedFinalForTurn = false
 
+        case .ttsSentenceStart:
+            if !lastDirectTTSText.isEmpty {
+                if let root = try? JSONSerialization.jsonObject(with: frame.payload) as? [String: Any] {
+                    let ttsType = root["tts_type"] as? String
+                    let sentenceText = (root["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    if ttsType == "chat_tts_text"
+                        || (!sentenceText.isEmpty && (lastDirectTTSText.contains(sentenceText) || sentenceText.contains(lastDirectTTSText))) {
+                        directTTSPlaybackStarted = true
+                    } else if sentenceText.isEmpty && (CFAbsoluteTimeGetCurrent() - directTTSSentAt) >= 0.05 {
+                        directTTSPlaybackStarted = true
+                    }
+                } else if (CFAbsoluteTimeGetCurrent() - directTTSSentAt) >= 0.05 {
+                    directTTSPlaybackStarted = true
+                }
+            }
+
         case .chatResponse:
+            consecutiveReconnects = 0
             if let root = try? JSONSerialization.jsonObject(with: frame.payload) as? [String: Any],
                let content = root["content"] as? String, !content.isEmpty {
-                if !lastDirectTTSText.isEmpty && lastDirectTTSText.contains(content) {
+                if !lastDirectTTSText.isEmpty
+                    && (lastDirectTTSText.contains(content) || content.contains(lastDirectTTSText)) {
                     break
                 }
                 continuation.yield(.outputTranscript(content, isFinal: false))
             }
 
-        case .chatEnded, .ttsEnded:
+        case .chatEnded:
+            // Never clear `lastDirectTTSText` on `.chatEnded`: `ChatTTSText (500)` ends on its own
+            // `.ttsEnded (359)`, whereas a prior LLM turn's trailing `.chatEnded` often arrives
+            // right after `speakAssistantText(...)` was sent.
+            if lastDirectTTSText.isEmpty || directTTSPlaybackStarted {
+                continuation.yield(.turnCompleted)
+            }
+
+        case .ttsEnded:
+            let elapsed = CFAbsoluteTimeGetCurrent() - directTTSSentAt
+            if !lastDirectTTSText.isEmpty && !directTTSPlaybackStarted && elapsed <= 2.5 {
+                // Ignore trailing `.ttsEnded` from a superseded prior turn before our direct TTS started.
+                break
+            }
             lastDirectTTSText = ""
+            directTTSPlaybackStarted = false
             continuation.yield(.turnCompleted)
 
         case .sessionFailed, .connectionFailed, .sessionFinished, .connectionFinished:
@@ -720,36 +818,33 @@ public actor DoubaoRealtimeClient: RealtimeSessionProvider {
         return nil
     }
 
-    private func attemptReconnect(reason: String) async {
-        guard !userInitiatedDisconnect else { return }
-        pingTask?.cancel()
-        pingTask = nil
-        webSocketTask?.cancel(with: .goingAway, reason: nil)
-        webSocketTask = nil
-        isSessionReady = false
+    private func attemptReconnect(reason: String) async -> URLSessionWebSocketTask? {
+        guard !userInitiatedDisconnect else { return nil }
+        closeSocketOnly(cancelCode: .goingAway)
 
         while !Task.isCancelled && !userInitiatedDisconnect {
             consecutiveReconnects += 1
             guard let delay = backoffPolicy.delay(forAttempt: consecutiveReconnects) else {
                 continuation.yield(.error("豆包语音重连失败（已达上限）: \(reason)"))
                 continuation.yield(.disconnected(reason: reason))
-                return
+                return nil
             }
             continuation.yield(.reconnecting(attempt: consecutiveReconnects, delaySeconds: delay))
             try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
-            guard !Task.isCancelled && !userInitiatedDisconnect else { return }
+            guard !Task.isCancelled && !userInitiatedDisconnect else { return nil }
             do {
-                try await openSocketAndHandshake()
-                return
+                return try await openSocketAndHandshake(spawnReceiveTask: false)
             } catch {
                 let msg = error.localizedDescription
                 if ReconnectBackoffPolicy.isNonRetryableError(msg) {
+                    closeSocketOnly(cancelCode: .goingAway)
                     continuation.yield(.error("豆包语音鉴权失败: \(msg)"))
                     continuation.yield(.disconnected(reason: msg))
-                    return
+                    return nil
                 }
             }
         }
+        return nil
     }
 
     public nonisolated func buildStartSessionPayload(systemInstruction: String) throws -> Data {

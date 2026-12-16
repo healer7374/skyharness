@@ -224,38 +224,93 @@ public actor InputExecutor {
         event.post(tap: .cghidEventTap)
     }
 
-    private func openApplication(_ nameOrBundleID: String) async throws {
-        let trimmed = nameOrBundleID.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            throw SkyControlError.appLaunchFailed(nameOrBundleID)
-        }
+    public static let appAliases: [String: [String]] = [
+        "邮件": ["Mail", "com.apple.mail"],
+        "mail": ["Mail", "com.apple.mail"],
+        "日历": ["Calendar", "com.apple.iCal"],
+        "备忘录": ["Notes", "com.apple.Notes"],
+        "提醒事项": ["Reminders", "com.apple.reminders"],
+        "信息": ["Messages", "com.apple.MobileSMS"],
+        "照片": ["Photos", "com.apple.Photos"],
+        "音乐": ["Music", "com.apple.Music", "NeteaseMusic", "QQMusic"],
+        "预览": ["Preview", "com.apple.Preview"],
+        "终端": ["Terminal", "com.apple.Terminal"],
+        "系统设置": ["System Settings", "com.apple.systempreferences"],
+        "设置": ["System Settings", "com.apple.systempreferences"],
+        "访达": ["Finder", "com.apple.finder"],
+        "浏览器": ["Safari", "com.apple.Safari", "Google Chrome", "com.google.Chrome"],
+        "safari": ["Safari", "com.apple.Safari"],
+        "safari浏览器": ["Safari", "com.apple.Safari"],
+        "哔哩哔哩": ["Bilibili", "bilibili", "tv.danmaku.bili", "com.bilibili.app.mac"],
+        "b站": ["Bilibili", "bilibili", "tv.danmaku.bili", "com.bilibili.app.mac"],
+        "bilibili": ["Bilibili", "bilibili", "tv.danmaku.bili", "com.bilibili.app.mac"],
+        "谷歌": ["Google Chrome", "com.google.Chrome", "Chrome"],
+        "谷歌浏览器": ["Google Chrome", "com.google.Chrome", "Chrome"],
+        "chrome": ["Google Chrome", "com.google.Chrome", "Chrome"],
+        "抖音": ["抖音", "Douyin"],
+        "douyin": ["抖音", "Douyin"],
+        "微信": ["WeChat", "微信", "com.tencent.xinWeChat"],
+        "wechat": ["WeChat", "微信", "com.tencent.xinWeChat"],
+        "飞书": ["Lark", "Feishu", "飞书"],
+        "钉钉": ["DingTalk", "钉钉"],
+        "网易云音乐": ["NeteaseMusic", "com.netease.163music"],
+        "qq音乐": ["QQMusic", "com.tencent.QQMusicMac"],
+    ]
 
-        let aliases: [String: [String]] = [
-            "抖音": ["抖音", "Douyin"],
-            "douyin": ["抖音", "Douyin"],
-            "微信": ["WeChat", "微信"],
-            "wechat": ["WeChat", "微信"],
-            "浏览器": ["Safari", "Google Chrome"],
-            "chrome": ["Google Chrome", "Chrome"],
-            "谷歌浏览器": ["Google Chrome"],
-            "备忘录": ["Notes"],
-            "设置": ["System Settings"],
-            "系统设置": ["System Settings"],
-            "终端": ["Terminal"],
-            "访达": ["Finder"],
-            "飞书": ["Lark", "Feishu", "飞书"],
-            "钉钉": ["DingTalk", "钉钉"],
-            "音乐": ["Music", "NeteaseMusic", "QQMusic"],
-            "网易云音乐": ["NeteaseMusic"],
-            "qq音乐": ["QQMusic"],
-        ]
-        var namesToTry = [trimmed]
-        if let mapped = aliases[trimmed.lowercased()] {
-            for item in mapped where !namesToTry.contains(item) {
-                namesToTry.append(item)
+    /// Expands a spoken or localized app name / bundle identifier (e.g. `"邮件"`, `"谷歌"`, `"哔哩哔哩"`)
+    /// into ordered candidate names and bundle IDs for lookup and launch.
+    public static func candidateAppIdentifiers(for nameOrBundleID: String) -> [String] {
+        let trimmed = nameOrBundleID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        var candidates = [trimmed]
+        if let mapped = appAliases[trimmed.lowercased()] {
+            for item in mapped where !candidates.contains(item) {
+                candidates.append(item)
             }
         }
+        return candidates
+    }
 
+    private func openApplication(_ nameOrBundleID: String) async throws {
+        let trimmed = nameOrBundleID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let namesToTry = Self.candidateAppIdentifiers(for: trimmed)
+        guard !namesToTry.isEmpty else {
+            throw SkyControlError.appLaunchFailed(nameOrBundleID)
+        }
+        let loweredTargets = Set(namesToTry.map { $0.lowercased() })
+
+        // 1. Check already-running applications first (matching localizedName, bundle basename, or bundleIdentifier).
+        let runningMatch: (activatedDirectly: Bool, bundleURL: URL?) = await MainActor.run {
+            for app in NSWorkspace.shared.runningApplications where !app.isTerminated {
+                let locName = app.localizedName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let bundleID = app.bundleIdentifier?.lowercased()
+                let bundleBase = app.bundleURL?.deletingPathExtension().lastPathComponent.lowercased()
+                let matched = (locName.map { loweredTargets.contains($0) } ?? false)
+                    || (bundleID.map { loweredTargets.contains($0) } ?? false)
+                    || (bundleBase.map { loweredTargets.contains($0) } ?? false)
+                if matched {
+                    app.unhide()
+                    if let bundleURL = app.bundleURL {
+                        return (false, bundleURL)
+                    }
+                    _ = app.activate(options: [.activateAllWindows])
+                    return (true, nil)
+                }
+            }
+            return (false, nil)
+        }
+
+        if runningMatch.activatedDirectly {
+            return
+        }
+        if let runningURL = runningMatch.bundleURL {
+            let config = NSWorkspace.OpenConfiguration()
+            config.activates = true
+            _ = try await NSWorkspace.shared.openApplication(at: runningURL, configuration: config)
+            return
+        }
+
+        // 2. Resolve installed application bundle URL by bundle ID, direct path, or localized display name.
         let url: URL? = await MainActor.run {
             let workspace = NSWorkspace.shared
             let fm = FileManager.default
@@ -273,15 +328,23 @@ public actor InputExecutor {
                     return URL(fileURLWithPath: path)
                 }
             }
-            // Case-insensitive fallback scan of /Applications and ~/Applications
-            let searchDirs = ["/Applications", NSHomeDirectory() + "/Applications", "/System/Applications"]
-            let loweredTargets = Set(namesToTry.map { $0.lowercased() })
+            let searchDirs = [
+                "/Applications",
+                NSHomeDirectory() + "/Applications",
+                "/System/Applications",
+                "/System/Applications/Utilities",
+            ]
             for dir in searchDirs {
                 if let entries = try? fm.contentsOfDirectory(atPath: dir) {
                     for entry in entries where entry.hasSuffix(".app") {
+                        let fullPath = "\(dir)/\(entry)"
                         let base = String(entry.dropLast(4)).lowercased()
-                        if loweredTargets.contains(base) {
-                            return URL(fileURLWithPath: "\(dir)/\(entry)")
+                        var display = fm.displayName(atPath: fullPath).lowercased()
+                        if display.hasSuffix(".app") {
+                            display = String(display.dropLast(4))
+                        }
+                        if loweredTargets.contains(base) || loweredTargets.contains(display) {
+                            return URL(fileURLWithPath: fullPath)
                         }
                     }
                 }
@@ -296,7 +359,7 @@ public actor InputExecutor {
             return
         }
 
-        // Last-resort `/usr/bin/open -a` fallback (supports localized Spotlight display names)
+        // 3. Last-resort `/usr/bin/open -a` fallback (supports Spotlight display names).
         for candidate in namesToTry {
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")

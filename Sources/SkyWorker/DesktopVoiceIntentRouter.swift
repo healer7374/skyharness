@@ -77,3 +77,41 @@ public enum DesktopVoiceIntentRouter {
         return .none
     }
 }
+
+/// Pure, unit-testable state machine tracking blind-reply audio/transcript suppression
+/// while an audio-only Realtime provider delegates visual inspection or actions to the Worker.
+public struct LiveOutputSuppressionState: Sendable, Equatable {
+    public private(set) var isSuppressed: Bool
+
+    public init(isSuppressed: Bool = false) {
+        self.isSuppressed = isSuppressed
+    }
+
+    /// Applies a routed spoken intent and returns `true` when any queued/in-flight live TTS
+    /// playback and pending AI transcript should be flushed immediately.
+    @discardableResult
+    public mutating func applyRoutedIntent(_ intent: DesktopVoiceIntent) -> Bool {
+        switch intent {
+        case .dispatchWorker, .steerWorker:
+            isSuppressed = true
+            return true
+        case .cancelWorker:
+            isSuppressed = false
+            return false
+        case .none, .confirm:
+            return false
+        }
+    }
+
+    /// Handles a voice barge-in `.interrupted` event: preserves suppression while a Worker task
+    /// is actively running so mid-task steering never leaks blind replies.
+    public mutating func handleInterrupted(isWorkerRunning: Bool) {
+        if !isWorkerRunning {
+            isSuppressed = false
+        }
+    }
+
+    public mutating func reset() {
+        isSuppressed = false
+    }
+}

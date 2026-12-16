@@ -79,20 +79,31 @@ class AdaptiveEchoGate:
 
 class VoiceAudioPipeline:
     """Bidirectional PCM16 audio I/O for Windows (`sounddevice`) with pure-Python
-    `AdaptiveEchoGate` (speaker/headset toggle) and `on_playback_idle` callback."""
+    `AdaptiveEchoGate` (speaker/headset toggle), generation-guarded playback flushing,
+    and deadlock-free lock discipline (`self._lock` never wraps blocking stream I/O or callbacks)."""
+
+    STALE_PLAYBACK_HEAL_SECONDS: float = 0.5
 
     def __init__(self, monitoring_mode: AudioMonitoringMode = AudioMonitoringMode.SPEAKER) -> None:
         self._lock = threading.Lock()
         self._input_muted = False
         self._running = False
         self._was_playing = False
+        self._playback_generation: int = 0
+        self._last_playback_enqueue_ts: float = -1e9
+        self._last_output_callback_ts: float = -1e9
         self._in_stream = None
         self._out_stream = None
-        self._play_chunks: collections.deque[bytearray] = collections.deque()
+        self._play_chunks: collections.deque[tuple[int, bytearray]] = collections.deque()
         self._echo_gate = AdaptiveEchoGate(mode=monitoring_mode)
         self._on_playback_idle: Callable[[], None] | None = None
         self._on_audio_level: Callable[[float], None] | None = None
         self._last_level_emit_ts: float = 0.0
+
+    @property
+    def playback_generation(self) -> int:
+        with self._lock:
+            return self._playback_generation
 
     def set_monitoring_mode(self, mode: AudioMonitoringMode) -> None:
         with self._lock:
@@ -110,6 +121,26 @@ class VoiceAudioPipeline:
         with self._lock:
             self._input_muted = muted
 
+    def _take_level_callback_locked(self, now: float) -> Callable[[float], None] | None:
+        """Must be called while holding `self._lock`; returns the callback without invoking it."""
+        if (now - self._last_level_emit_ts) >= 0.042:
+            self._last_level_emit_ts = now
+            return self._on_audio_level
+        return None
+
+    @staticmethod
+    def _close_stream_unlocked(stream: object | None) -> None:
+        if stream is None:
+            return
+        try:
+            stream.stop()  # type: ignore[attr-defined]
+        except Exception:
+            pass
+        try:
+            stream.close()  # type: ignore[attr-defined]
+        except Exception:
+            pass
+
     def start(
         self,
         on_input_pcm16: Callable[[bytes], None],
@@ -117,28 +148,64 @@ class VoiceAudioPipeline:
     ) -> None:
         import sounddevice as sd  # type: ignore[import-not-found]
 
+        now_init = time.monotonic()
         with self._lock:
             if self._running:
                 return
             self._input_muted = initially_muted
             self._was_playing = False
+            self._playback_generation += 1
+            self._last_playback_enqueue_ts = -1e9
+            self._last_output_callback_ts = now_init
             self._play_chunks.clear()
             self._echo_gate.reset()
+            stale_in = self._in_stream
+            stale_out = self._out_stream
+            self._in_stream = None
+            self._out_stream = None
+
+        # Never call blocking sounddevice stream teardown while holding self._lock
+        self._close_stream_unlocked(stale_in)
+        self._close_stream_unlocked(stale_out)
 
         def input_callback(indata: bytes, _frames: int, _time_info: object, _status: object) -> None:
             raw = bytes(indata)
             now = time.monotonic()
+            level_cb: Callable[[float], None] | None = None
+            level_val = 0.0
+            out_stream_ref = self._out_stream
+            out_active = True if out_stream_ref is None else bool(getattr(out_stream_ref, "active", True))
+
             with self._lock:
-                if self._input_muted:
-                    self._emit_level_if_due(0.0, now)
-                    on_input_pcm16(b"\x00" * len(raw))
+                if not self._running:
                     return
-                is_playing = bool(self._play_chunks)
-                allowed = self._echo_gate.should_transmit_input(raw, timestamp=now, is_output_playing=is_playing)
+                if self._input_muted:
+                    level_cb = self._take_level_callback_locked(now)
+                    muted = True
+                    allowed = False
+                else:
+                    muted = False
+                    if self._play_chunks:
+                        last_activity = max(self._last_playback_enqueue_ts, self._last_output_callback_ts)
+                        if (not out_active) or ((now - last_activity) > self.STALE_PLAYBACK_HEAL_SECONDS):
+                            self._play_chunks.clear()
+                            self._was_playing = False
+                    is_playing = bool(self._play_chunks)
+                    allowed = self._echo_gate.should_transmit_input(raw, timestamp=now, is_output_playing=is_playing)
+                    if allowed:
+                        level_cb = self._take_level_callback_locked(now)
+
+            if muted:
+                if level_cb is not None:
+                    level_cb(0.0)
+                on_input_pcm16(b"\x00" * len(raw))
+                return
+
             if allowed:
                 rms = compute_pcm16_rms(raw)
-                boosted = min(1.0, (rms * 4.5) ** 0.75)
-                self._emit_level_if_due(boosted, now)
+                level_val = min(1.0, (rms * 4.5) ** 0.75)
+                if level_cb is not None:
+                    level_cb(level_val)
                 on_input_pcm16(raw)
             else:
                 on_input_pcm16(b"\x00" * len(raw))
@@ -147,10 +214,18 @@ class VoiceAudioPipeline:
             needed = frames * 2  # 16-bit mono = 2 bytes per frame
             written = 0
             idle_cb: Callable[[], None] | None = None
+            level_cb: Callable[[float], None] | None = None
+            level_val = 0.0
             now = time.monotonic()
+
             with self._lock:
+                self._last_output_callback_ts = now
+                cur_gen = self._playback_generation
                 while written < needed and self._play_chunks:
-                    head = self._play_chunks[0]
+                    chunk_gen, head = self._play_chunks[0]
+                    if chunk_gen != cur_gen:
+                        self._play_chunks.popleft()
+                        continue
                     take = min(needed - written, len(head))
                     outdata[written : written + take] = head[:take]
                     written += take
@@ -163,7 +238,9 @@ class VoiceAudioPipeline:
                     self._was_playing = True
                     chunk = bytes(outdata[:written])
                     self._echo_gate.observe_output_chunk(chunk, timestamp=now)
-                    self._emit_level_if_due(min(1.0, compute_pcm16_rms(chunk) * 3.2), now)
+                    level_cb = self._take_level_callback_locked(now)
+                    if level_cb is not None:
+                        level_val = min(1.0, compute_pcm16_rms(chunk) * 3.2)
                 elif self._was_playing:
                     self._was_playing = False
                     idle_cb = self._on_playback_idle
@@ -171,63 +248,76 @@ class VoiceAudioPipeline:
             if written < needed:
                 outdata[written:needed] = b"\x00" * (needed - written)
 
+            if level_cb is not None:
+                level_cb(level_val)
             if idle_cb is not None:
                 idle_cb()
 
-        self._in_stream = sd.RawInputStream(
+        in_stream = sd.RawInputStream(
             samplerate=16_000,
             channels=1,
             dtype="int16",
             blocksize=1600,
             callback=input_callback,
         )
-        self._out_stream = sd.RawOutputStream(
+        out_stream = sd.RawOutputStream(
             samplerate=24_000,
             channels=1,
             dtype="int16",
             blocksize=2400,
             callback=output_callback,
         )
-        self._in_stream.start()
-        self._out_stream.start()
         with self._lock:
+            self._in_stream = in_stream
+            self._out_stream = out_stream
             self._running = True
 
-    def enqueue_output_pcm24k(self, pcm16_data: bytes) -> None:
+        # Start streams OUTSIDE self._lock so PortAudio callback threads cannot deadlock on self._lock
+        try:
+            in_stream.start()
+            out_stream.start()
+        except Exception:
+            with self._lock:
+                self._running = False
+                self._in_stream = None
+                self._out_stream = None
+            self._close_stream_unlocked(in_stream)
+            self._close_stream_unlocked(out_stream)
+            raise
+
+    def enqueue_output_pcm24k(self, pcm16_data: bytes, generation: int | None = None) -> None:
         if not pcm16_data:
             return
+        now = time.monotonic()
         with self._lock:
             if not self._running:
                 return
-            self._play_chunks.append(bytearray(pcm16_data))
+            if generation is not None and generation != self._playback_generation:
+                return
+            self._last_playback_enqueue_ts = now
+            self._play_chunks.append((self._playback_generation, bytearray(pcm16_data)))
 
     def flush_playback(self) -> None:
         with self._lock:
+            self._playback_generation += 1
             self._play_chunks.clear()
             self._was_playing = False
-
-    def _emit_level_if_due(self, level: float, now: float) -> None:
-        cb: Callable[[float], None] | None = None
-        with self._lock:
-            if (now - self._last_level_emit_ts) >= 0.042:
-                self._last_level_emit_ts = now
-                cb = self._on_audio_level
-        if cb is not None:
-            cb(level)
+            self._echo_gate.reset()
 
     def stop(self) -> None:
         with self._lock:
-            if not self._running:
+            if not self._running and self._in_stream is None and self._out_stream is None:
                 return
             self._running = False
             self._was_playing = False
+            self._playback_generation += 1
             self._play_chunks.clear()
             self._echo_gate.reset()
-        if self._in_stream is not None:
-            self._in_stream.stop()
-            self._in_stream.close()
+            in_stream = self._in_stream
+            out_stream = self._out_stream
             self._in_stream = None
-        if self._out_stream is not None:
-            self._out_stream.stop()
-            self._out_stream.close()
             self._out_stream = None
+
+        # Stop and close streams OUTSIDE self._lock to eliminate AB-BA callback lock inversion
+        self._close_stream_unlocked(in_stream)
+        self._close_stream_unlocked(out_stream)

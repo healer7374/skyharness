@@ -87,7 +87,9 @@ public final class VoiceAudioPipeline: @unchecked Sendable {
     private var isRunning = false
     private var inputMuted = false
     private var pendingPlaybackBuffers = 0
-    private var playbackGeneration = 0
+    private var playbackGeneration: UInt64 = 0
+    private var lastPlaybackEnqueueAt: CFAbsoluteTime = 0
+    private var configChangeObserver: NSObjectProtocol?
     private var hardwareVPIOUnavailable = false
     private var activeEchoProtection: AudioEchoProtectionKind = .hardwareVPIO
     private var echoGate = SwiftAdaptiveEchoGate(mode: .speaker)
@@ -102,6 +104,18 @@ public final class VoiceAudioPipeline: @unchecked Sendable {
             channels: 1,
             interleaved: false
         )!
+    }
+
+    public var currentPlaybackGeneration: UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return playbackGeneration
+    }
+
+    public var currentPendingPlaybackBuffers: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return pendingPlaybackBuffers
     }
 
     public func setMonitoringMode(_ mode: AudioMonitoringMode) {
@@ -152,40 +166,127 @@ public final class VoiceAudioPipeline: @unchecked Sendable {
         }
 
         lock.lock()
-        defer { lock.unlock() }
-        if isRunning { return activeEchoProtection }
-
+        if isRunning {
+            let active = activeEchoProtection
+            lock.unlock()
+            return active
+        }
         inputMuted = initiallyMuted
         echoGate.mode = monitoringMode
         echoGate.reset()
+        let vpioAllowed = !hardwareVPIOUnavailable
+        let oldObserver = configChangeObserver
+        configChangeObserver = nil
+        lock.unlock()
+
+        if let oldObserver {
+            NotificationCenter.default.removeObserver(oldObserver)
+        }
 
         // Multi-channel MacBook mic arrays (e.g. 3-ch MacBook Air) and previously failed VPIO
         // devices trigger CoreAudio -10875 on subsequent starts; skip VPIO directly on those devices.
-        let shouldAttemptVPIO = !hardwareVPIOUnavailable && Self.isHardwareVPIOLikelySupported()
+        let shouldAttemptVPIO = vpioAllowed && Self.isHardwareVPIOLikelySupported()
 
         if shouldAttemptVPIO {
             do {
-                try startInternal(enableVoiceProcessing: true, onInputPCM16: onInputPCM16)
-                activeEchoProtection = .hardwareVPIO
-                isRunning = true
+                let (freshEngine, freshPlayer) = try buildAndStartEngine(
+                    enableVoiceProcessing: true,
+                    onInputPCM16: onInputPCM16
+                )
+                installRunningEngine(
+                    freshEngine: freshEngine,
+                    freshPlayer: freshPlayer,
+                    protection: .hardwareVPIO
+                )
                 return .hardwareVPIO
             } catch {
+                lock.lock()
                 hardwareVPIOUnavailable = true
-                cleanupEngineLocked()
+                lock.unlock()
                 // Allow coreaudiod a brief moment to release the failed VPIO aggregate unit.
                 Thread.sleep(forTimeInterval: 0.15)
             }
         }
 
         do {
-            try startInternal(enableVoiceProcessing: false, onInputPCM16: onInputPCM16)
-            activeEchoProtection = .softwareAdaptiveGate
-            isRunning = true
+            let (freshEngine, freshPlayer) = try buildAndStartEngine(
+                enableVoiceProcessing: false,
+                onInputPCM16: onInputPCM16
+            )
+            installRunningEngine(
+                freshEngine: freshEngine,
+                freshPlayer: freshPlayer,
+                protection: .softwareAdaptiveGate
+            )
             return .softwareAdaptiveGate
         } catch let fallbackError {
-            cleanupEngineLocked()
             throw AudioPipelineError.engineStartFailed(fallbackError.localizedDescription)
         }
+    }
+
+    private func installRunningEngine(
+        freshEngine: AVAudioEngine,
+        freshPlayer: AVAudioPlayerNode,
+        protection: AudioEchoProtectionKind
+    ) {
+        let observer = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: freshEngine,
+            queue: nil
+        ) { [weak self, weak freshEngine] _ in
+            guard let self, let freshEngine else { return }
+            self.handleConfigurationChange(for: freshEngine)
+        }
+
+        lock.lock()
+        let previousEngine = self.engine
+        let previousPlayer = self.playerNode
+        let previousObserver = self.configChangeObserver
+        self.engine = freshEngine
+        self.playerNode = freshPlayer
+        self.configChangeObserver = observer
+        self.activeEchoProtection = protection
+        self.playbackGeneration &+= 1
+        self.pendingPlaybackBuffers = 0
+        self.lastPlaybackEnqueueAt = 0
+        self.isRunning = true
+        lock.unlock()
+
+        if let previousObserver {
+            NotificationCenter.default.removeObserver(previousObserver)
+        }
+        if previousEngine !== freshEngine {
+            Self.teardownEngineUnlocked(engine: previousEngine, player: previousPlayer)
+        }
+    }
+
+    private func handleConfigurationChange(for targetEngine: AVAudioEngine) {
+        var idleCallback: (@Sendable () -> Void)?
+        lock.lock()
+        let shouldRestart = isRunning && (self.engine === targetEngine)
+        if shouldRestart {
+            if pendingPlaybackBuffers > 0 {
+                idleCallback = onPlaybackIdle
+            }
+            playbackGeneration &+= 1
+            pendingPlaybackBuffers = 0
+            lastPlaybackEnqueueAt = 0
+            echoGate.reset()
+        }
+        lock.unlock()
+
+        idleCallback?()
+        if shouldRestart && !targetEngine.isRunning {
+            targetEngine.prepare()
+            try? targetEngine.start()
+        }
+    }
+
+    private static func teardownEngineUnlocked(engine: AVAudioEngine, player: AVAudioPlayerNode) {
+        engine.inputNode.removeTap(onBus: 0)
+        player.stop()
+        engine.stop()
+        engine.reset()
     }
 
     private static func isHardwareVPIOLikelySupported() -> Bool {
@@ -195,14 +296,18 @@ public final class VoiceAudioPipeline: @unchecked Sendable {
         return chCount >= 1 && chCount <= 2
     }
 
-    private func startInternal(
+    private func buildAndStartEngine(
         enableVoiceProcessing: Bool,
         onInputPCM16: @escaping @Sendable (Data) -> Void
-    ) throws {
+    ) throws -> (AVAudioEngine, AVAudioPlayerNode) {
         let freshEngine = AVAudioEngine()
         let freshPlayer = AVAudioPlayerNode()
-        self.engine = freshEngine
-        self.playerNode = freshPlayer
+        var started = false
+        defer {
+            if !started {
+                Self.teardownEngineUnlocked(engine: freshEngine, player: freshPlayer)
+            }
+        }
 
         let inputNode = freshEngine.inputNode
         if enableVoiceProcessing {
@@ -236,16 +341,26 @@ public final class VoiceAudioPipeline: @unchecked Sendable {
         let useSoftwareGate = !enableVoiceProcessing
         inputNode.removeTap(onBus: 0)
         // Pass `format: nil` so CoreAudio always uses the device's native bus format (e.g. 3-ch 48kHz on MacBook Air).
-        inputNode.installTap(onBus: 0, bufferSize: 1600, format: nil) { [weak self] buffer, _ in
+        inputNode.installTap(onBus: 0, bufferSize: 1600, format: nil) { [weak self, weak freshPlayer] buffer, _ in
             guard let self else { return }
             let frameCount = Int(buffer.frameLength)
             guard frameCount > 0 else { return }
 
+            let nodePlaying = freshPlayer?.isPlaying ?? false
             let now = ProcessInfo.processInfo.systemUptime
+            let wallNow = CFAbsoluteTimeGetCurrent()
+            var healedIdleCallback: (@Sendable () -> Void)?
+
             self.lock.lock()
+            if !nodePlaying && self.pendingPlaybackBuffers > 0 && (wallNow - self.lastPlaybackEnqueueAt) > 0.5 {
+                self.pendingPlaybackBuffers = 0
+                healedIdleCallback = self.onPlaybackIdle
+            }
             let muted = self.inputMuted
             let isPlaying = self.pendingPlaybackBuffers > 0
             self.lock.unlock()
+
+            healedIdleCallback?()
 
             let ratio = targetFormat.sampleRate / monoSourceFormat.sampleRate
             let approxOutSamples = max(Int((Double(frameCount) * ratio).rounded()), 160)
@@ -322,26 +437,14 @@ public final class VoiceAudioPipeline: @unchecked Sendable {
         freshEngine.prepare()
         try freshEngine.start()
         freshPlayer.play()
+        started = true
+        return (freshEngine, freshPlayer)
     }
 
-    private func cleanupEngineLocked() {
-        engine.inputNode.removeTap(onBus: 0)
-        playerNode.stop()
-        engine.stop()
-        engine.reset()
-        playbackGeneration += 1
-        pendingPlaybackBuffers = 0
-    }
-
-    /// Schedules a 24kHz little-endian mono PCM16 chunk received from Gemini Live for playback.
+    /// Schedules a 24kHz little-endian mono PCM16 chunk received from the realtime voice model for playback.
     public func enqueueOutputPCM24k(_ pcm16Data: Data) {
         let sampleCount = pcm16Data.count / MemoryLayout<Int16>.size
         guard sampleCount > 0 else { return }
-
-        lock.lock()
-        let running = isRunning
-        lock.unlock()
-        guard running else { return }
 
         guard let buffer = AVAudioPCMBuffer(
             pcmFormat: playbackFormat,
@@ -366,16 +469,23 @@ public final class VoiceAudioPipeline: @unchecked Sendable {
         }
 
         let now = ProcessInfo.processInfo.systemUptime
+        let wallNow = CFAbsoluteTimeGetCurrent()
         emitNormalizedLevelIfDue(min(1.0, outRMS * 3.2))
 
         lock.lock()
-        echoGate.observeOutputRMS(outRMS, at: now)
-        if !playerNode.isPlaying {
-            playerNode.play()
+        guard isRunning else {
+            lock.unlock()
+            return
         }
+        echoGate.observeOutputRMS(outRMS, at: now)
         pendingPlaybackBuffers += 1
+        lastPlaybackEnqueueAt = wallNow
         let gen = playbackGeneration
-        playerNode.scheduleBuffer(buffer) { [weak self] in
+        let activeEngine = engine
+        let player = playerNode
+        lock.unlock()
+
+        player.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
             guard let self else { return }
             var idleCallback: (@Sendable () -> Void)?
             self.lock.lock()
@@ -388,27 +498,48 @@ public final class VoiceAudioPipeline: @unchecked Sendable {
             self.lock.unlock()
             idleCallback?()
         }
-        lock.unlock()
+        if activeEngine.isRunning && !player.isPlaying {
+            player.play()
+        }
     }
 
     public func stop() {
         lock.lock()
-        defer { lock.unlock() }
-        guard isRunning else { return }
-        cleanupEngineLocked()
-        echoGate.reset()
+        guard isRunning else {
+            lock.unlock()
+            return
+        }
         isRunning = false
+        playbackGeneration &+= 1
+        pendingPlaybackBuffers = 0
+        lastPlaybackEnqueueAt = 0
+        echoGate.reset()
+        let engineToStop = engine
+        let playerToStop = playerNode
+        let obsToRemove = configChangeObserver
+        configChangeObserver = nil
+        lock.unlock()
+
+        if let obsToRemove {
+            NotificationCenter.default.removeObserver(obsToRemove)
+        }
+        Self.teardownEngineUnlocked(engine: engineToStop, player: playerToStop)
     }
 
-    /// Immediately flushes queued AI speech buffers on voice barge-in or emergency stop.
+    /// Immediately flushes queued AI speech buffers on voice barge-in, worker steering, or emergency stop.
+    /// Never holds `self.lock` across `playerNode.stop()` so CoreAudio completion callbacks cannot deadlock.
     public func flushPlayback() {
         lock.lock()
-        defer { lock.unlock() }
-        guard isRunning else { return }
-        playbackGeneration += 1
+        playbackGeneration &+= 1
         pendingPlaybackBuffers = 0
-        playerNode.stop()
-        playerNode.play()
+        lastPlaybackEnqueueAt = 0
+        let running = isRunning
+        let player = playerNode
+        lock.unlock()
+
+        if running {
+            player.stop()
+        }
     }
 
     private func emitNormalizedLevelIfDue(_ level: Float) {
