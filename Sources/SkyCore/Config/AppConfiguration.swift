@@ -33,7 +33,7 @@ public enum CredentialAccount {
 
 public struct ProviderEndpointConfig: Codable, Sendable, Equatable {
     public static let defaultDoubaoArkBaseURL = "https://ark.cn-beijing.volces.com/api/v3"
-    public static let defaultDoubaoArkModel = "doubao-1-5-vision-pro-32k-250115"
+    public static let defaultDoubaoArkModel = "doubao-seed-2-2-turbo-261215"
     public static let defaultDoubaoRealtimeURL = "wss://openspeech.bytedance.com/api/v3/realtime/dialogue"
     public static let defaultDoubaoSpeaker = "zh_female_vv_jupiter_bigtts"
 

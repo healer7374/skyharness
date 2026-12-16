@@ -370,9 +370,6 @@ public actor DoubaoRealtimeClient: RealtimeSessionProvider {
     public func connect(systemInstruction: String) async throws {
         let appID = (endpoint.appID ?? ProcessInfo.processInfo.environment["VOLC_SPEECH_APP_ID"] ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !appID.isEmpty else {
-            throw DoubaoRealtimeError.missingAppID
-        }
         guard let token = credentialStore.secret(
             forAccount: CredentialAccount.doubaoSpeechAccessToken,
             envVar: CredentialAccount.doubaoSpeechEnvVar
@@ -455,29 +452,87 @@ public actor DoubaoRealtimeClient: RealtimeSessionProvider {
             ? DoubaoBinaryProtocol.defaultResourceID
             : (endpoint.model.contains("volc.") ? endpoint.model : DoubaoBinaryProtocol.defaultResourceID)
 
-        var request = URLRequest(url: url)
-        request.timeoutInterval = 15.0
-        request.setValue(activeAppID, forHTTPHeaderField: "X-Api-App-ID")
-        request.setValue(activeAccessToken, forHTTPHeaderField: "X-Api-Access-Key")
-        request.setValue(resourceID, forHTTPHeaderField: "X-Api-Resource-Id")
-        request.setValue(DoubaoBinaryProtocol.defaultAppKey, forHTTPHeaderField: "X-Api-App-Key")
-        request.setValue(UUID().uuidString, forHTTPHeaderField: "X-Api-Connect-Id")
-
-        let session = URLSession(configuration: .default)
-        let task = session.webSocketTask(with: request)
-        self.webSocketTask = task
-        task.resume()
-
-        // Step 1: StartConnection (event=1) -> expect ConnectionStarted (event=50)
-        let startConnFrame = DoubaoBinaryProtocol.encodeClientFullRequest(event: .startConnection)
-        try await task.send(.data(startConnFrame))
-        let connReply = try await receiveBinaryData(from: task)
-        guard let connFrame = DoubaoBinaryProtocol.decodeServerFrame(connReply) else {
-            throw DoubaoRealtimeError.handshakeFailed("无法解析 StartConnection 响应帧。")
+        // Support both Volcengine legacy Access Token (`X-Api-Access-Key` + `X-Api-App-ID`)
+        // and the new 2025/2026 Speech Console unified API Key (`x-api-key`).
+        var headerStrategies: [[String: String]] = []
+        if !activeAppID.isEmpty {
+            headerStrategies.append([
+                "X-Api-App-ID": activeAppID,
+                "X-Api-Access-Key": activeAccessToken,
+                "X-Api-Resource-Id": resourceID,
+                "X-Api-App-Key": DoubaoBinaryProtocol.defaultAppKey,
+            ])
+            headerStrategies.append([
+                "X-Api-App-ID": activeAppID,
+                "x-api-key": activeAccessToken,
+                "X-Api-Resource-Id": resourceID,
+                "X-Api-App-Key": DoubaoBinaryProtocol.defaultAppKey,
+            ])
         }
-        if connFrame.messageType == DoubaoBinaryProtocol.msgTypeServerError || connFrame.eventCode == DoubaoEventCode.connectionFailed.rawValue {
-            let detail = String(data: connFrame.payload, encoding: .utf8) ?? "code=\(connFrame.errorCode ?? 0)"
-            throw DoubaoRealtimeError.handshakeFailed(detail)
+        headerStrategies.append([
+            "x-api-key": activeAccessToken,
+            "X-Api-Resource-Id": resourceID,
+            "X-Api-App-Key": DoubaoBinaryProtocol.defaultAppKey,
+        ])
+        headerStrategies.append([
+            "x-api-key": activeAccessToken,
+            "X-Api-Resource-Id": resourceID,
+        ])
+
+        var connectedTask: URLSessionWebSocketTask?
+        var lastError: Error?
+
+        for (strategyIdx, baseHeaders) in headerStrategies.enumerated() {
+            var request = URLRequest(url: url)
+            request.timeoutInterval = 15.0
+            for (k, v) in baseHeaders {
+                request.setValue(v, forHTTPHeaderField: k)
+            }
+            request.setValue(UUID().uuidString, forHTTPHeaderField: "X-Api-Connect-Id")
+
+            let session = URLSession(configuration: .default)
+            let task = session.webSocketTask(with: request)
+            self.webSocketTask = task
+            task.resume()
+
+            // Step 1: StartConnection (event=1) -> expect ConnectionStarted (event=50)
+            let startConnFrame = DoubaoBinaryProtocol.encodeClientFullRequest(event: .startConnection)
+            do {
+                try await task.send(.data(startConnFrame))
+                let connReply = try await receiveBinaryData(from: task)
+                guard let connFrame = DoubaoBinaryProtocol.decodeServerFrame(connReply) else {
+                    throw DoubaoRealtimeError.handshakeFailed("无法解析 StartConnection 响应帧。")
+                }
+                if connFrame.messageType == DoubaoBinaryProtocol.msgTypeServerError
+                    || connFrame.eventCode == DoubaoEventCode.connectionFailed.rawValue {
+                    let detail = String(data: connFrame.payload, encoding: .utf8) ?? "code=\(connFrame.errorCode ?? 0)"
+                    throw DoubaoRealtimeError.handshakeFailed(detail)
+                }
+                connectedTask = task
+                break
+            } catch {
+                task.cancel(with: .goingAway, reason: nil)
+                if let http = task.response as? HTTPURLResponse {
+                    let apiStatus = http.value(forHTTPHeaderField: "X-Api-Status-Code") ?? ""
+                    let apiMsg = http.value(forHTTPHeaderField: "X-Api-Message") ?? ""
+                    let logID = http.value(forHTTPHeaderField: "X-Tt-Logid") ?? ""
+                    var detailParts: [String] = ["HTTP \(http.statusCode)"]
+                    if !apiStatus.isEmpty { detailParts.append("code=\(apiStatus)") }
+                    if !apiMsg.isEmpty { detailParts.append(apiMsg) }
+                    if !logID.isEmpty { detailParts.append("logid=\(logID)") }
+                    lastError = DoubaoRealtimeError.handshakeFailed(detailParts.joined(separator: " | "))
+                    if (http.statusCode == 401 || http.statusCode == 403) && strategyIdx + 1 < headerStrategies.count {
+                        continue
+                    }
+                    throw lastError!
+                }
+                lastError = DoubaoRealtimeError.handshakeFailed(error.localizedDescription)
+                throw lastError!
+            }
+        }
+
+        guard let task = connectedTask else {
+            throw lastError ?? DoubaoRealtimeError.handshakeFailed("无法连接豆包实时语音服务端。")
         }
 
         // Step 2: StartSession (event=100) -> expect SessionStarted (event=150)

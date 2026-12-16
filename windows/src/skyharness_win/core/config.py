@@ -42,7 +42,7 @@ class ProviderKind(str, Enum):
 DOUBAO_SPEECH_ACCOUNT = "doubaoSpeech"
 DOUBAO_SPEECH_ENV_VAR = "VOLC_SPEECH_ACCESS_KEY"
 DEFAULT_DOUBAO_ARK_BASE_URL = "https://ark.cn-beijing.volces.com/api/v3"
-DEFAULT_DOUBAO_ARK_MODEL = "doubao-1-5-vision-pro-32k-250115"
+DEFAULT_DOUBAO_ARK_MODEL = "doubao-seed-2-2-turbo-261215"
 DEFAULT_DOUBAO_REALTIME_URL = "wss://openspeech.bytedance.com/api/v3/realtime/dialogue"
 DEFAULT_DOUBAO_SPEAKER = "zh_female_vv_jupiter_bigtts"
 

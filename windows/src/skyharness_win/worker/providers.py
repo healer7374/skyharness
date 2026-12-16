@@ -411,15 +411,15 @@ class OpenAICompatibleWorkerProvider:
         candidates = [self.endpoint.model.strip()]
         if self._credential_kind == ProviderKind.DOUBAO:
             for fb in (
+                "doubao-seed-2-2-turbo-261215",
+                "doubao-seed-2-1-pro-260915",
+                "doubao-seed-2-1-lite-260915",
+                "doubao-seed-2-0-pro-260215",
+                "doubao-seed-2-0-lite-260428",
                 "doubao-seed-1-6-vision-250815",
                 "doubao-seed-1-6-251015",
-                "doubao-seed-1-6-250615",
-                "doubao-seed-1-6-flash-250828",
                 "doubao-1-5-thinking-vision-pro-250428",
                 "doubao-1-5-ui-tars-250428",
-                "doubao-1-5-vision-pro-250328",
-                "doubao-seed-2-0-pro-260215",
-                "doubao-seed-2-0-lite-260215",
             ):
                 if fb not in candidates:
                     candidates.append(fb)
@@ -451,6 +451,7 @@ class OpenAICompatibleWorkerProvider:
         content: list[dict[str, Any]],
         *,
         include_response_format: bool,
+        disable_doubao_thinking: bool = True,
     ) -> tuple[dict[str, Any], int]:
         body: dict[str, Any] = {
             "model": model_id,
@@ -458,11 +459,13 @@ class OpenAICompatibleWorkerProvider:
         }
         if include_response_format:
             body["response_format"] = {"type": "json_object"}
+        if self._credential_kind == ProviderKind.DOUBAO and disable_doubao_thinking and "seed" in model_id.lower():
+            body["thinking"] = {"type": "disabled"}
         resp: httpx.Response | None = None
         latency_ms = 0
         for attempt in range(1, 3):
             started = time.perf_counter()
-            async with httpx.AsyncClient(timeout=30.0) as client:
+            async with httpx.AsyncClient(timeout=45.0) as client:
                 resp = await client.post(url, headers=headers, json=body)
             latency_ms = int((time.perf_counter() - started) * 1000)
             if WorkerRetryPolicy.is_transient_http_status(resp.status_code) and attempt < 2:
@@ -472,8 +475,24 @@ class OpenAICompatibleWorkerProvider:
         assert resp is not None
         if not (200 <= resp.status_code < 300):
             low = resp.text.lower()
+            if resp.status_code == 400 and disable_doubao_thinking and "thinking" in low:
+                return await self._post_chat(
+                    url,
+                    headers,
+                    model_id,
+                    content,
+                    include_response_format=include_response_format,
+                    disable_doubao_thinking=False,
+                )
             if resp.status_code == 400 and include_response_format and ("response_format" in low or "json_object" in low):
-                return await self._post_chat(url, headers, model_id, content, include_response_format=False)
+                return await self._post_chat(
+                    url,
+                    headers,
+                    model_id,
+                    content,
+                    include_response_format=False,
+                    disable_doubao_thinking=disable_doubao_thinking,
+                )
             raise RuntimeError(
                 f"Provider HTTP {resp.status_code}: {WorkerRetryPolicy.extract_readable_error(resp.text)}"
             )

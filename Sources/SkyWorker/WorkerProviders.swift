@@ -260,16 +260,22 @@ public enum WorkerProviderFactory {
                   let list = root["data"] as? [[String: Any]] else {
                 return []
             }
-            let ids = list.compactMap { $0["id"] as? String }
-            // Rank vision / seed / ui-tars / custom ep- endpoints first for quick picking.
+            let ids = list.compactMap { $0["id"] as? String }.filter { rawID in
+                let l = rawID.lowercased()
+                let excluded = ["embedding", "seedream", "seedance", "tts", "asr", "rerank", "whisper", "moderation", "audio"]
+                return !excluded.contains { l.contains($0) }
+            }
+            // Rank custom ep- endpoints and multimodal Doubao Seed / UI-TARS / Vision chat models first.
             return ids.sorted { a, b in
                 let score: (String) -> Int = { s in
                     let l = s.lowercased()
                     if l.hasPrefix("ep-") { return 0 }
-                    if l.contains("ui-tars") { return 1 }
-                    if l.contains("vision") { return 2 }
-                    if l.contains("seed-2") || l.contains("seed-1-6") || l.contains("seed-1.6") { return 3 }
-                    return 4
+                    if l.contains("seed-2-2") || l.contains("seed-2.2") { return 1 }
+                    if l.contains("seed-2-1") || l.contains("seed-2.1") { return 2 }
+                    if l.contains("seed-2-0") || l.contains("seed-2.0") { return 3 }
+                    if l.contains("ui-tars") { return 4 }
+                    if l.contains("vision") || l.contains("seed-1-6") { return 5 }
+                    return 6
                 }
                 let sa = score(a), sb = score(b)
                 return sa != sb ? sa < sb : a < b
@@ -560,7 +566,8 @@ public struct OpenAICompatibleWorkerProvider: WorkerModelProvider {
                 return step
             } catch let WorkerProviderError.httpError(code, body) {
                 lastError = WorkerProviderError.httpError(statusCode: code, body: body)
-                if credentialKind == .doubao && code == 404 {
+                let unsupportedModel = (code == 400 && body.lowercased().contains("does not support this api"))
+                if credentialKind == .doubao && (code == 404 || unsupportedModel) {
                     if !expandedDoubaoFallbacks {
                         expandedDoubaoFallbacks = true
                         let discovered = (try? await WorkerProviderFactory.discoverAvailableModels(
@@ -579,8 +586,8 @@ public struct OpenAICompatibleWorkerProvider: WorkerModelProvider {
                         continue
                     }
                     throw WorkerProviderError.httpError(
-                        statusCode: 404,
-                        body: "模型「\(endpoint.model)」未在当前火山方舟账号开通。请前往「模型与设置」点击「检测可用模型」，或在火山方舟控制台「在线推理」复制你的接入点 ID (ep-xxxx) / 在「开通管理」开通豆包视觉模型。"
+                        statusCode: code,
+                        body: "模型「\(endpoint.model)」未在当前火山方舟账号开通或不支持对话接口。请前往「模型与设置」点击「检测当前 Key 可用模型」选用豆包 Seed 模型，或填入推理接入点 ep-xxxx。"
                     )
                 }
                 throw WorkerProviderError.httpError(statusCode: code, body: body)
@@ -593,17 +600,15 @@ public struct OpenAICompatibleWorkerProvider: WorkerModelProvider {
     }
 
     private static let knownDoubaoVisionFallbacks: [String] = [
+        "doubao-seed-2-2-turbo-261215",
+        "doubao-seed-2-1-pro-260915",
+        "doubao-seed-2-1-lite-260915",
         "doubao-seed-2-0-pro-260215",
-        "doubao-seed-2-0-lite-260215",
-        "doubao-seed-2-0-mini-260215",
-        "doubao-seed-1-8-251228",
+        "doubao-seed-2-0-lite-260428",
         "doubao-seed-1-6-vision-250815",
         "doubao-seed-1-6-251015",
-        "doubao-seed-1-6-250615",
-        "doubao-seed-1-6-flash-250828",
         "doubao-1-5-thinking-vision-pro-250428",
         "doubao-1-5-ui-tars-250428",
-        "doubao-1-5-vision-pro-250328",
     ]
 
     private func postChatCompletion(
@@ -611,7 +616,8 @@ public struct OpenAICompatibleWorkerProvider: WorkerModelProvider {
         apiKey: String?,
         model: String,
         contentParts: [[String: Any]],
-        includeResponseFormat: Bool
+        includeResponseFormat: Bool,
+        disableDoubaoThinking: Bool = true
     ) async throws -> (Data, Int) {
         var body: [String: Any] = [
             "model": model,
@@ -622,10 +628,14 @@ public struct OpenAICompatibleWorkerProvider: WorkerModelProvider {
         if includeResponseFormat {
             body["response_format"] = ["type": "json_object"]
         }
+        // Doubao Seed 1.6/2.x models default to deep thinking (30s+); disable thinking for low-latency GUI steps.
+        if credentialKind == .doubao && disableDoubaoThinking && model.lowercased().contains("seed") {
+            body["thinking"] = ["type": "disabled"]
+        }
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
-        request.timeoutInterval = 30.0
+        request.timeoutInterval = 45.0
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         if let apiKey, !apiKey.isEmpty {
             request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
@@ -650,15 +660,27 @@ public struct OpenAICompatibleWorkerProvider: WorkerModelProvider {
 
         if let http = lastResponse as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
             let bodyText = String(data: lastData, encoding: .utf8) ?? ""
-            // Some vision / GUI models (e.g. Doubao UI-TARS, Qwen-VL, Ollama) reject response_format=json_object.
-            if http.statusCode == 400 && includeResponseFormat &&
-                (bodyText.lowercased().contains("response_format") || bodyText.lowercased().contains("json_object")) {
+            let lowerBody = bodyText.lowercased()
+            if http.statusCode == 400 && disableDoubaoThinking && lowerBody.contains("thinking") {
                 return try await postChatCompletion(
                     url: url,
                     apiKey: apiKey,
                     model: model,
                     contentParts: contentParts,
-                    includeResponseFormat: false
+                    includeResponseFormat: includeResponseFormat,
+                    disableDoubaoThinking: false
+                )
+            }
+            // Some vision / GUI models (e.g. Doubao UI-TARS, Qwen-VL, Ollama) reject response_format=json_object.
+            if http.statusCode == 400 && includeResponseFormat &&
+                (lowerBody.contains("response_format") || lowerBody.contains("json_object")) {
+                return try await postChatCompletion(
+                    url: url,
+                    apiKey: apiKey,
+                    model: model,
+                    contentParts: contentParts,
+                    includeResponseFormat: false,
+                    disableDoubaoThinking: disableDoubaoThinking
                 )
             }
             throw WorkerProviderError.httpError(statusCode: http.statusCode, body: bodyText)

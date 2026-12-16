@@ -235,11 +235,9 @@ class DoubaoRealtimeClient:
 
     async def connect(self, system_instruction: str) -> None:
         app_id = (self.endpoint.app_id or os.environ.get("VOLC_SPEECH_APP_ID") or "").strip()
-        if not app_id:
-            raise RuntimeError("Missing Volcengine Speech App ID (set in Settings or VOLC_SPEECH_APP_ID).")
         token = self._creds.secret(DOUBAO_SPEECH_ACCOUNT, DOUBAO_SPEECH_ENV_VAR)
         if not token:
-            raise RuntimeError("Missing Doubao Speech Access Token (set in Settings or VOLC_SPEECH_ACCESS_KEY).")
+            raise RuntimeError("Missing Doubao Speech Access Token / API Key (set in Settings or VOLC_SPEECH_ACCESS_KEY).")
         self._system_instruction = system_instruction
         self._app_id = app_id
         self._access_token = token
@@ -326,23 +324,63 @@ class DoubaoRealtimeClient:
             if "volc." in (self.endpoint.model or "")
             else DoubaoBinaryProtocol.DEFAULT_RESOURCE_ID
         )
-        headers = {
-            "X-Api-App-ID": self._app_id,
-            "X-Api-Access-Key": self._access_token,
-            "X-Api-Resource-Id": resource_id,
-            "X-Api-App-Key": DoubaoBinaryProtocol.DEFAULT_APP_KEY,
-            "X-Api-Connect-Id": str(uuid.uuid4()),
-        }
-        self._ws = await websockets.connect(url, additional_headers=headers, max_size=16 * 1024 * 1024)
+        strategies: list[dict[str, str]] = []
+        if self._app_id:
+            strategies.append(
+                {
+                    "X-Api-App-ID": self._app_id,
+                    "X-Api-Access-Key": self._access_token,
+                    "X-Api-Resource-Id": resource_id,
+                    "X-Api-App-Key": DoubaoBinaryProtocol.DEFAULT_APP_KEY,
+                }
+            )
+            strategies.append(
+                {
+                    "X-Api-App-ID": self._app_id,
+                    "x-api-key": self._access_token,
+                    "X-Api-Resource-Id": resource_id,
+                    "X-Api-App-Key": DoubaoBinaryProtocol.DEFAULT_APP_KEY,
+                }
+            )
+        strategies.append(
+            {
+                "x-api-key": self._access_token,
+                "X-Api-Resource-Id": resource_id,
+                "X-Api-App-Key": DoubaoBinaryProtocol.DEFAULT_APP_KEY,
+            }
+        )
+        strategies.append({"x-api-key": self._access_token, "X-Api-Resource-Id": resource_id})
 
-        # Step 1: StartConnection
-        await self._ws.send(DoubaoBinaryProtocol.encode_client_full_request(DoubaoEventCode.START_CONNECTION))
-        raw_conn = await self._ws.recv()
-        conn_bytes = raw_conn.encode("utf-8") if isinstance(raw_conn, str) else raw_conn
-        conn_frame = DoubaoBinaryProtocol.decode_server_frame(conn_bytes)
-        if conn_frame is None or conn_frame.message_type == DoubaoBinaryProtocol.MSG_SERVER_ERROR or conn_frame.event_code == DoubaoEventCode.CONNECTION_FAILED:
-            detail = conn_frame.payload.decode("utf-8", errors="replace") if conn_frame else "invalid frame"
-            raise RuntimeError(f"Doubao StartConnection failed: {detail}")
+        last_exc: Exception | None = None
+        for idx, base_headers in enumerate(strategies):
+            headers = dict(base_headers)
+            headers["X-Api-Connect-Id"] = str(uuid.uuid4())
+            try:
+                self._ws = await websockets.connect(url, additional_headers=headers, max_size=16 * 1024 * 1024)
+                # Step 1: StartConnection
+                await self._ws.send(DoubaoBinaryProtocol.encode_client_full_request(DoubaoEventCode.START_CONNECTION))
+                raw_conn = await self._ws.recv()
+                conn_bytes = raw_conn.encode("utf-8") if isinstance(raw_conn, str) else raw_conn
+                conn_frame = DoubaoBinaryProtocol.decode_server_frame(conn_bytes)
+                if conn_frame is None or conn_frame.message_type == DoubaoBinaryProtocol.MSG_SERVER_ERROR or conn_frame.event_code == DoubaoEventCode.CONNECTION_FAILED:
+                    detail = conn_frame.payload.decode("utf-8", errors="replace") if conn_frame else "invalid frame"
+                    raise RuntimeError(f"Doubao StartConnection failed: {detail}")
+                last_exc = None
+                break
+            except Exception as exc:
+                last_exc = exc
+                if self._ws is not None:
+                    try:
+                        await self._ws.close()
+                    except Exception:
+                        pass
+                    self._ws = None
+                if ("401" in str(exc) or "403" in str(exc)) and idx + 1 < len(strategies):
+                    continue
+                raise
+
+        if last_exc is not None:
+            raise last_exc
 
         # Step 2: StartSession
         sess_payload = self.build_start_session_payload(self._system_instruction)
