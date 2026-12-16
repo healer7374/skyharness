@@ -215,7 +215,7 @@ private struct AuroraControlCenterView: View {
                         Image(systemName: controller.isLiveSessionActive ? "stop.fill" : "mic.fill")
                             .font(.system(size: 11, weight: .bold))
                         Text(controller.isLiveSessionActive ? controller.t(.stopLive) : controller.t(.startLive))
-                        KbdBadge("⌃Space", theme: theme)
+                        KbdBadge("⌃Space", onBrightSurface: !controller.isLiveSessionActive, theme: theme)
                     }
                 }
                 .buttonStyle(AuroraPillButtonStyle(tone: controller.isLiveSessionActive ? .danger : .aurora, theme: theme))

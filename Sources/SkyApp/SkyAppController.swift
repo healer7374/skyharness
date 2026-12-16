@@ -325,18 +325,30 @@ public final class SkyAppController: ObservableObject {
                 try await client.connect(systemInstruction: instruction)
 
                 let initiallyMuted = self.config.voiceTriggerMode == .pushToTalk
-                try self.audioPipeline.start(initiallyMuted: initiallyMuted) { pcmChunk in
+                let aecKind = try self.audioPipeline.start(
+                    initiallyMuted: initiallyMuted,
+                    monitoringMode: self.config.audioMonitoringMode
+                ) { pcmChunk in
                     Task {
                         try? await client.sendAudioPCM(pcmChunk)
                     }
                 }
 
                 self.startVideoStream(to: client)
+                self.activeErrorBanner = nil
                 self.hudController.viewModel.sessionState = .listening
                 self.hudController.viewModel.subtitle = initiallyMuted
                     ? self.t(.hudListeningPTT)
                     : self.t(.hudListening)
-                self.appendLog("Gemini Live connected + hardware AEC mic streaming.")
+                let aecLabel = aecKind == .hardwareVPIO
+                    ? (self.resolvedLanguage == .zhHans ? "硬件回声消除" : "Hardware AEC")
+                    : (self.resolvedLanguage == .zhHans ? "自适应软件回声门控" : "Adaptive Echo Gate")
+                self.appendTimeline(
+                    .system,
+                    title: self.resolvedLanguage == .zhHans ? "实时语音已连接" : "Gemini Live Connected",
+                    detail: "\(self.config.liveProvider.model) · \(aecLabel)"
+                )
+                self.appendLog("Gemini Live connected (\(aecKind.rawValue)).")
 
                 for await event in client.events {
                     if Task.isCancelled { break }

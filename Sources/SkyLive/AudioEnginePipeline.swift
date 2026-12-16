@@ -1,5 +1,6 @@
 import AVFoundation
 import Foundation
+import SkyCore
 
 public enum AudioPipelineError: Error, LocalizedError, Sendable {
     case microphonePermissionDenied
@@ -15,18 +16,80 @@ public enum AudioPipelineError: Error, LocalizedError, Sendable {
     }
 }
 
+public enum AudioEchoProtectionKind: String, Sendable {
+    case hardwareVPIO
+    case softwareAdaptiveGate
+}
+
+/// Pure-Swift adaptive acoustic echo gate engaged automatically whenever macOS hardware
+/// `VoiceProcessingIO` cannot initialize (e.g. multi-mic arrays / virtual audio devices -> `-10875`).
+public struct SwiftAdaptiveEchoGate: Sendable {
+    public var mode: AudioMonitoringMode
+    public var echoRatio: Float
+    public var minBargeInRMS: Float
+    public var hangoverSeconds: TimeInterval
+
+    private var smoothedOutputRMS: Float = 0.0
+    private var lastPlaybackTimestamp: TimeInterval = -1e9
+
+    public init(
+        mode: AudioMonitoringMode = .speaker,
+        echoRatio: Float = 1.75,
+        minBargeInRMS: Float = 0.08,
+        hangoverSeconds: TimeInterval = 0.25
+    ) {
+        self.mode = mode
+        self.echoRatio = max(1.0, echoRatio)
+        self.minBargeInRMS = max(0.01, minBargeInRMS)
+        self.hangoverSeconds = max(0.0, hangoverSeconds)
+    }
+
+    public mutating func observeOutputRMS(_ rms: Float, at timestamp: TimeInterval) {
+        smoothedOutputRMS = 0.65 * smoothedOutputRMS + 0.35 * rms
+        if rms > 0.004 {
+            lastPlaybackTimestamp = timestamp
+        }
+    }
+
+    public mutating func shouldTransmitInput(
+        micRMS: Float,
+        at timestamp: TimeInterval,
+        isOutputPlaying: Bool
+    ) -> Bool {
+        if mode == .headset {
+            return true
+        }
+        let inHangover = (timestamp - lastPlaybackTimestamp) <= hangoverSeconds
+        if !isOutputPlaying && !inHangover {
+            smoothedOutputRMS *= 0.8
+            return true
+        }
+        let threshold = min(0.85, max(minBargeInRMS, smoothedOutputRMS * echoRatio))
+        return micRMS >= threshold
+    }
+
+    public mutating func reset() {
+        smoothedOutputRMS = 0.0
+        lastPlaybackTimestamp = -1e9
+    }
+}
+
 /// Manages bidirectional microphone capture (16kHz PCM16 mono) and AI voice playback
-/// (24kHz PCM16 mono from Gemini Live) with macOS hardware Voice Processing Acoustic
-/// Echo Cancellation (AEC) so users can barge in mid-sentence.
+/// (24kHz PCM16 mono from Gemini Live). Automatically handles multi-channel MacBook mic arrays
+/// (e.g. 3-ch 48kHz) and seamlessly falls back from hardware Voice Processing (`-10875`) to
+/// standard `AVAudioEngine` + `SwiftAdaptiveEchoGate`.
 public final class VoiceAudioPipeline: @unchecked Sendable {
-    private let engine = AVAudioEngine()
-    private let playerNode = AVAudioPlayerNode()
+    private var engine = AVAudioEngine()
+    private var playerNode = AVAudioPlayerNode()
     private let playbackFormat: AVAudioFormat
     private let lock = NSLock()
+
     private var isRunning = false
     private var inputMuted = false
     private var pendingPlaybackBuffers = 0
     private var playbackGeneration = 0
+    private var activeEchoProtection: AudioEchoProtectionKind = .hardwareVPIO
+    private var echoGate = SwiftAdaptiveEchoGate(mode: .speaker)
     private var onPlaybackIdle: (@Sendable () -> Void)?
     private var onAudioLevel: (@Sendable (Float) -> Void)?
     private var lastLevelEmitTime: TimeInterval = 0
@@ -38,6 +101,12 @@ public final class VoiceAudioPipeline: @unchecked Sendable {
             channels: 1,
             interleaved: false
         )!
+    }
+
+    public func setMonitoringMode(_ mode: AudioMonitoringMode) {
+        lock.lock()
+        echoGate.mode = mode
+        lock.unlock()
     }
 
     public func setOnPlaybackIdle(_ callback: (@Sendable () -> Void)?) {
@@ -68,83 +137,169 @@ public final class VoiceAudioPipeline: @unchecked Sendable {
         lock.unlock()
     }
 
-    /// Starts microphone input capture with Voice Processing AEC enabled and readies the
-    /// output playback node. Emits mono 16kHz PCM16 little-endian audio chunks.
+    /// Starts bidirectional audio capture & playback. Tries macOS hardware Voice Processing first;
+    /// if CoreAudio returns `-10875` (`kAudioUnitErr_FailedInitialization`) or any VPIO error,
+    /// seamlessly rebuilds a clean standard `AVAudioEngine` paired with `SwiftAdaptiveEchoGate`.
+    @discardableResult
     public func start(
         initiallyMuted: Bool = false,
+        monitoringMode: AudioMonitoringMode = .speaker,
         onInputPCM16: @escaping @Sendable (Data) -> Void
-    ) throws {
+    ) throws -> AudioEchoProtectionKind {
         guard Self.hasMicrophonePermission() else {
             throw AudioPipelineError.microphonePermissionDenied
         }
 
         lock.lock()
         defer { lock.unlock() }
-        guard !isRunning else { return }
+        if isRunning { return activeEchoProtection }
+
         inputMuted = initiallyMuted
+        echoGate.mode = monitoringMode
+        echoGate.reset()
 
-        let inputNode = engine.inputNode
-        try inputNode.setVoiceProcessingEnabled(true)
+        do {
+            try startInternal(enableVoiceProcessing: true, onInputPCM16: onInputPCM16)
+            activeEchoProtection = .hardwareVPIO
+            isRunning = true
+            return .hardwareVPIO
+        } catch {
+            // Cleanly discard the failed VPIO engine and retry with standard AVAudioEngine + software echo gate.
+            cleanupEngineLocked()
+            do {
+                try startInternal(enableVoiceProcessing: false, onInputPCM16: onInputPCM16)
+                activeEchoProtection = .softwareAdaptiveGate
+                isRunning = true
+                return .softwareAdaptiveGate
+            } catch let fallbackError {
+                cleanupEngineLocked()
+                throw AudioPipelineError.engineStartFailed(fallbackError.localizedDescription)
+            }
+        }
+    }
 
-        if !engine.attachedNodes.contains(playerNode) {
-            engine.attach(playerNode)
-            engine.connect(playerNode, to: engine.mainMixerNode, format: playbackFormat)
+    private func startInternal(
+        enableVoiceProcessing: Bool,
+        onInputPCM16: @escaping @Sendable (Data) -> Void
+    ) throws {
+        let freshEngine = AVAudioEngine()
+        let freshPlayer = AVAudioPlayerNode()
+        self.engine = freshEngine
+        self.playerNode = freshPlayer
+
+        let inputNode = freshEngine.inputNode
+        if enableVoiceProcessing {
+            try inputNode.setVoiceProcessingEnabled(true)
         }
 
-        let inputFormat = inputNode.outputFormat(forBus: 0)
-        guard let targetFormat = AVAudioFormat(
+        freshEngine.attach(freshPlayer)
+        freshEngine.connect(freshPlayer, to: freshEngine.mainMixerNode, format: playbackFormat)
+
+        let hwFormat = inputNode.outputFormat(forBus: 0)
+        guard hwFormat.sampleRate > 0, hwFormat.channelCount > 0 else {
+            throw AudioPipelineError.engineStartFailed("Audio input device reported invalid format (\(hwFormat)).")
+        }
+
+        guard let monoSourceFormat = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: hwFormat.sampleRate,
+            channels: 1,
+            interleaved: false
+        ),
+        let targetFormat = AVAudioFormat(
             commonFormat: .pcmFormatInt16,
             sampleRate: 16_000,
             channels: 1,
             interleaved: true
         ),
-        let converter = AVAudioConverter(from: inputFormat, to: targetFormat) else {
-            throw AudioPipelineError.engineStartFailed("Could not initialize 16kHz PCM16 audio converter.")
+        let converter = AVAudioConverter(from: monoSourceFormat, to: targetFormat) else {
+            throw AudioPipelineError.engineStartFailed("Could not initialize mono 16kHz PCM16 audio converter.")
         }
 
+        let useSoftwareGate = !enableVoiceProcessing
         inputNode.removeTap(onBus: 0)
-        inputNode.installTap(onBus: 0, bufferSize: 1600, format: inputFormat) { [weak self] buffer, _ in
+        // Pass `format: nil` so CoreAudio always uses the device's native bus format (e.g. 3-ch 48kHz on MacBook Air).
+        inputNode.installTap(onBus: 0, bufferSize: 1600, format: nil) { [weak self] buffer, _ in
             guard let self else { return }
+            let frameCount = Int(buffer.frameLength)
+            guard frameCount > 0 else { return }
+
+            let now = ProcessInfo.processInfo.systemUptime
             self.lock.lock()
             let muted = self.inputMuted
+            let isPlaying = self.pendingPlaybackBuffers > 0
             self.lock.unlock()
             if muted { return }
 
-            let ratio = targetFormat.sampleRate / inputFormat.sampleRate
-            let frameCapacity = AVAudioFrameCount(max(Double(buffer.frameLength) * ratio, 1))
+            // Downmix arbitrary N-channel Float32 hardware input (1ch / 2ch / 3ch MacBook Air / etc.) to mono Float32.
+            guard let srcChannels = buffer.floatChannelData,
+                  let monoBuffer = AVAudioPCMBuffer(pcmFormat: monoSourceFormat, frameCapacity: buffer.frameLength),
+                  let monoDest = monoBuffer.floatChannelData?[0] else {
+                return
+            }
+            monoBuffer.frameLength = buffer.frameLength
+            let channelCount = max(Int(buffer.format.channelCount), 1)
+            let invCh = 1.0 / Float(channelCount)
+            var sumSq: Float = 0
+            for i in 0..<frameCount {
+                var sum: Float = 0
+                for ch in 0..<channelCount {
+                    sum += srcChannels[ch][i]
+                }
+                let sample = sum * invCh
+                monoDest[i] = sample
+                sumSq += sample * sample
+            }
+
+            let micRMS = sqrt(sumSq / Float(frameCount))
+
+            if useSoftwareGate {
+                self.lock.lock()
+                let allow = self.echoGate.shouldTransmitInput(micRMS: micRMS, at: now, isOutputPlaying: isPlaying)
+                self.lock.unlock()
+                if !allow { return }
+            }
+
+            let ratio = targetFormat.sampleRate / monoSourceFormat.sampleRate
+            let frameCapacity = AVAudioFrameCount(max(Double(frameCount) * ratio + 16.0, 16.0))
             guard let outBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: frameCapacity) else {
                 return
             }
 
-            var error: NSError?
+            var convError: NSError?
             var consumed = false
-            converter.convert(to: outBuffer, error: &error) { _, outStatus in
+            converter.convert(to: outBuffer, error: &convError) { _, outStatus in
                 if consumed {
                     outStatus.pointee = .noDataNow
                     return nil
                 }
                 consumed = true
                 outStatus.pointee = .haveData
-                return buffer
+                return monoBuffer
             }
 
-            if error == nil, let channelData = outBuffer.int16ChannelData {
+            if convError == nil, outBuffer.frameLength > 0, let channelData = outBuffer.int16ChannelData {
                 let sampleCount = Int(outBuffer.frameLength)
                 let byteCount = sampleCount * MemoryLayout<Int16>.size
                 let data = Data(bytes: channelData[0], count: byteCount)
-                self.emitAudioLevelIfDue(samples: channelData[0], count: sampleCount)
+                let boosted = min(1.0, pow(micRMS * 4.5, 0.75))
+                self.emitNormalizedLevelIfDue(boosted)
                 onInputPCM16(data)
             }
         }
 
-        do {
-            try engine.start()
-            playerNode.play()
-            isRunning = true
-        } catch {
-            inputNode.removeTap(onBus: 0)
-            throw AudioPipelineError.engineStartFailed(error.localizedDescription)
-        }
+        freshEngine.prepare()
+        try freshEngine.start()
+        freshPlayer.play()
+    }
+
+    private func cleanupEngineLocked() {
+        engine.inputNode.removeTap(onBus: 0)
+        playerNode.stop()
+        engine.stop()
+        engine.reset()
+        playbackGeneration += 1
+        pendingPlaybackBuffers = 0
     }
 
     /// Schedules a 24kHz little-endian mono PCM16 chunk received from Gemini Live for playback.
@@ -166,6 +321,7 @@ public final class VoiceAudioPipeline: @unchecked Sendable {
         }
 
         buffer.frameLength = AVAudioFrameCount(sampleCount)
+        var outRMS: Float = 0
         pcm16Data.withUnsafeBytes { rawBuffer in
             let int16Ptr = rawBuffer.bindMemory(to: Int16.self)
             let scale: Float = 1.0 / 32768.0
@@ -175,11 +331,14 @@ public final class VoiceAudioPipeline: @unchecked Sendable {
                 floatChannel[i] = v
                 sumSq += v * v
             }
-            let rms = sqrt(sumSq / Float(max(sampleCount, 1)))
-            self.emitNormalizedLevelIfDue(min(1.0, rms * 3.2))
+            outRMS = sqrt(sumSq / Float(max(sampleCount, 1)))
         }
 
+        let now = ProcessInfo.processInfo.systemUptime
+        emitNormalizedLevelIfDue(min(1.0, outRMS * 3.2))
+
         lock.lock()
+        echoGate.observeOutputRMS(outRMS, at: now)
         if !playerNode.isPlaying {
             playerNode.play()
         }
@@ -205,11 +364,8 @@ public final class VoiceAudioPipeline: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         guard isRunning else { return }
-        playbackGeneration += 1
-        pendingPlaybackBuffers = 0
-        engine.inputNode.removeTap(onBus: 0)
-        playerNode.stop()
-        engine.stop()
+        cleanupEngineLocked()
+        echoGate.reset()
         isRunning = false
     }
 
@@ -222,20 +378,6 @@ public final class VoiceAudioPipeline: @unchecked Sendable {
         pendingPlaybackBuffers = 0
         playerNode.stop()
         playerNode.play()
-    }
-
-    private func emitAudioLevelIfDue(samples: UnsafePointer<Int16>, count: Int) {
-        guard count > 0 else { return }
-        var sumSq: Float = 0
-        let scale: Float = 1.0 / 32768.0
-        for i in 0..<count {
-            let v = Float(samples[i]) * scale
-            sumSq += v * v
-        }
-        let rms = sqrt(sumSq / Float(count))
-        // Perceptually boosted amplitude curve so conversational speech drives clear bar heights.
-        let boosted = min(1.0, pow(rms * 4.5, 0.75))
-        emitNormalizedLevelIfDue(boosted)
     }
 
     private func emitNormalizedLevelIfDue(_ level: Float) {

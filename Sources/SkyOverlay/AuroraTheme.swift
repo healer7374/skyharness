@@ -187,25 +187,30 @@ public struct AuroraCard<Content: View>: View {
 /// Crisp Raycast/Linear-style monospace keyboard shortcut cap (`⌃Space`, `Esc×2`, `⌥`).
 public struct KbdBadge: View {
     public let keys: String
+    private let onBrightSurface: Bool
     private let theme: SkyThemeTokens
 
-    public init(_ keys: String, theme: SkyThemeTokens = .auroraGlass) {
+    public init(_ keys: String, onBrightSurface: Bool = false, theme: SkyThemeTokens = .auroraGlass) {
         self.keys = keys
+        self.onBrightSurface = onBrightSurface
         self.theme = theme
     }
 
     public var body: some View {
         Text(keys)
             .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-            .foregroundStyle(theme.textSecondary)
+            .foregroundStyle(onBrightSurface ? Color.black.opacity(0.86) : theme.textSecondary)
             .padding(.horizontal, 6)
             .padding(.vertical, 2.5)
             .background(
                 RoundedRectangle(cornerRadius: theme.radiusKbd, style: .continuous)
-                    .fill(Color.white.opacity(0.07))
+                    .fill(onBrightSurface ? Color.black.opacity(0.14) : Color.white.opacity(0.07))
                     .overlay(
                         RoundedRectangle(cornerRadius: theme.radiusKbd, style: .continuous)
-                            .stroke(theme.topSpecularStroke, lineWidth: 0.8)
+                            .stroke(
+                                onBrightSurface ? AnyShapeStyle(Color.black.opacity(0.22)) : AnyShapeStyle(theme.topSpecularStroke),
+                                lineWidth: 0.8
+                            )
                     )
             )
     }

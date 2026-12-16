@@ -555,4 +555,25 @@ struct SkyHarnessTests {
         #expect(LiveSessionState.executingFastAction.visualPhase == .executing)
         #expect(LiveSessionState.runningWorkerTask.visualPhase == .executing)
     }
+
+    @Test("SwiftAdaptiveEchoGate suppresses speaker echo during playback and passes headset/loud speech")
+    func swiftAdaptiveEchoGateBehavior() {
+        var gate = SwiftAdaptiveEchoGate(mode: .speaker, echoRatio: 1.75, minBargeInRMS: 0.08, hangoverSeconds: 0.25)
+        gate.observeOutputRMS(0.15, at: 10.0)
+        gate.observeOutputRMS(0.15, at: 10.05)
+
+        // Low-level echo during playback & hangover is blocked
+        #expect(gate.shouldTransmitInput(micRMS: 0.09, at: 10.08, isOutputPlaying: true) == false)
+        #expect(gate.shouldTransmitInput(micRMS: 0.09, at: 10.20, isOutputPlaying: false) == false)
+
+        // Deliberate loud human speech interrupts immediately
+        #expect(gate.shouldTransmitInput(micRMS: 0.42, at: 10.08, isOutputPlaying: true) == true)
+
+        // Quiet speech passes once hangover finishes
+        #expect(gate.shouldTransmitInput(micRMS: 0.03, at: 10.50, isOutputPlaying: false) == true)
+
+        // Headset mode allows full-duplex always
+        gate.mode = .headset
+        #expect(gate.shouldTransmitInput(micRMS: 0.03, at: 10.08, isOutputPlaying: true) == true)
+    }
 }
