@@ -5,6 +5,7 @@ import base64
 import json
 import uuid
 from collections.abc import AsyncIterator
+from dataclasses import dataclass
 from typing import Any
 
 import websockets
@@ -18,13 +19,38 @@ from ..core.models import (
 )
 
 
+@dataclass(frozen=True)
+class ReconnectBackoffPolicy:
+    """Exponential backoff policy matching macOS `SkyLive.ReconnectBackoffPolicy` 1:1."""
+
+    max_attempts: int = 5
+    base_delay_seconds: float = 1.0
+    max_delay_seconds: float = 16.0
+
+    def delay_for_attempt(self, attempt: int) -> float | None:
+        if attempt < 1 or attempt > self.max_attempts:
+            return None
+        return min(self.base_delay_seconds * (2.0 ** (attempt - 1)), self.max_delay_seconds)
+
+    @staticmethod
+    def is_non_retryable_error(message: str) -> bool:
+        lower = message.lower()
+        markers = (
+            "401", "403", "unauthorized", "forbidden",
+            "api_key_invalid", "invalid api key", "permission_denied",
+        )
+        return any(m in lower for m in markers)
+
+
 class GeminiLiveClient:
-    """Async Gemini Live Bidi WebSocket client matching macOS `SkyLive.GeminiLiveClient` 1:1."""
+    """Async Gemini Live Bidi WebSocket client with `sessionResumption` handles, `goAway`
+    graceful reconnect, and exponential backoff matching macOS `SkyLive.GeminiLiveClient`."""
 
     def __init__(
         self,
         endpoint: ProviderEndpointConfig | None = None,
         credential_store: CredentialStore | None = None,
+        backoff_policy: ReconnectBackoffPolicy | None = None,
     ) -> None:
         self.endpoint = endpoint or ProviderEndpointConfig(
             kind=ProviderKind.GEMINI,
@@ -32,22 +58,29 @@ class GeminiLiveClient:
             base_url=None,
         )
         self._creds = credential_store or KeyringCredentialStore()
+        self._backoff = backoff_policy or ReconnectBackoffPolicy()
         self._ws: Any = None
         self._queue: asyncio.Queue[RealtimeSessionEvent | None] = asyncio.Queue()
         self._recv_task: asyncio.Task[None] | None = None
+        self._system_instruction: str = ""
+        self._api_key: str = ""
+        self._resumption_handle: str | None = None
+        self._user_disconnected: bool = False
+        self._reconnect_attempt: int = 0
 
     async def connect(self, system_instruction: str) -> None:
         api_key = self._creds.api_key(ProviderKind.GEMINI)
         if not api_key:
             raise RuntimeError("Missing GEMINI_API_KEY. Configure it in Settings or environment.")
 
-        url = self.build_websocket_url(api_key)
-        self._ws = await websockets.connect(url, max_size=16 * 1024 * 1024)
-        await self._send_json(self.build_setup_payload(system_instruction))
-        await self._queue.put(RealtimeSessionEvent(kind="connected"))
-        self._recv_task = asyncio.create_task(self._receive_loop())
+        self._system_instruction = system_instruction
+        self._api_key = api_key
+        self._user_disconnected = False
+        self._reconnect_attempt = 0
+        await self._open_socket_and_setup()
 
     async def disconnect(self) -> None:
+        self._user_disconnected = True
         if self._recv_task is not None:
             self._recv_task.cancel()
             self._recv_task = None
@@ -57,6 +90,7 @@ class GeminiLiveClient:
             except Exception:
                 pass
             self._ws = None
+        self._resumption_handle = None
         await self._queue.put(RealtimeSessionEvent(kind="disconnected", reason="Client disconnected"))
         await self._queue.put(None)
 
@@ -68,6 +102,8 @@ class GeminiLiveClient:
             yield item
 
     async def send_audio_pcm(self, pcm16_data: bytes) -> None:
+        if self._ws is None:
+            return
         await self._send_json(
             {
                 "realtimeInput": {
@@ -82,6 +118,8 @@ class GeminiLiveClient:
         )
 
     async def send_video_frame_jpeg(self, jpeg_data: bytes) -> None:
+        if self._ws is None:
+            return
         await self._send_json(
             {
                 "realtimeInput": {
@@ -135,13 +173,17 @@ class GeminiLiveClient:
             ws_base = "wss://generativelanguage.googleapis.com"
         return f"{ws_base}/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key={api_key}"
 
-    def build_setup_payload(self, system_instruction: str) -> dict[str, Any]:
+    def build_setup_payload(self, system_instruction: str, resumption_handle: str | None = None) -> dict[str, Any]:
         model = self.endpoint.model
         model_path = model if model.startswith("models/") else f"models/{model}"
+        resumption: dict[str, Any] = {}
+        if resumption_handle:
+            resumption["handle"] = resumption_handle
         return {
             "setup": {
                 "model": model_path,
                 "generationConfig": {"responseModalities": ["AUDIO"]},
+                "sessionResumption": resumption,
                 "inputAudioTranscription": {},
                 "outputAudioTranscription": {},
                 "systemInstruction": {"parts": [{"text": system_instruction}]},
@@ -149,23 +191,86 @@ class GeminiLiveClient:
             }
         }
 
+    async def _open_socket_and_setup(self) -> None:
+        if self._ws is not None:
+            try:
+                await self._ws.close()
+            except Exception:
+                pass
+        url = self.build_websocket_url(self._api_key)
+        self._ws = await websockets.connect(url, max_size=16 * 1024 * 1024)
+        await self._send_json(self.build_setup_payload(self._system_instruction, self._resumption_handle))
+        self._reconnect_attempt = 0
+        await self._queue.put(RealtimeSessionEvent(kind="connected"))
+        self._recv_task = asyncio.create_task(self._receive_loop(self._ws))
+
     async def _send_json(self, obj: dict[str, Any]) -> None:
         if self._ws is None:
             raise RuntimeError("GeminiLiveClient is not connected.")
         await self._ws.send(json.dumps(obj))
 
-    async def _receive_loop(self) -> None:
+    async def _receive_loop(self, ws: Any) -> None:
         try:
-            async for raw in self._ws:
+            async for raw in ws:
                 payload = raw.encode("utf-8") if isinstance(raw, str) else raw
                 for event in self.parse_server_message(payload):
+                    if event.kind == "sessionResumptionHandleUpdated" and event.text:
+                        self._resumption_handle = event.text
                     await self._queue.put(event)
+                    if event.kind == "serverGoAway":
+                        await self._attempt_reconnect("Server requested graceful reconnect (goAway)")
+                        return
+            if not self._user_disconnected:
+                await self._attempt_reconnect("WebSocket closed by server")
         except asyncio.CancelledError:
             return
         except Exception as exc:
-            await self._queue.put(RealtimeSessionEvent(kind="error", text=str(exc)))
-            await self._queue.put(RealtimeSessionEvent(kind="disconnected", reason=str(exc)))
-            await self._queue.put(None)
+            if self._user_disconnected:
+                return
+            msg = str(exc)
+            if ReconnectBackoffPolicy.is_non_retryable_error(msg):
+                await self._queue.put(RealtimeSessionEvent(kind="error", text=f"Authentication failed: {msg}"))
+                await self._queue.put(RealtimeSessionEvent(kind="disconnected", reason=msg))
+                await self._queue.put(None)
+                return
+            await self._attempt_reconnect(msg)
+
+    async def _attempt_reconnect(self, reason: str) -> None:
+        self._ws = None
+        while not self._user_disconnected:
+            self._reconnect_attempt += 1
+            delay = self._backoff.delay_for_attempt(self._reconnect_attempt)
+            if delay is None:
+                await self._queue.put(
+                    RealtimeSessionEvent(
+                        kind="error",
+                        text=f"Reconnect exhausted after {self._backoff.max_attempts} attempts: {reason}",
+                    )
+                )
+                await self._queue.put(RealtimeSessionEvent(kind="disconnected", reason=reason))
+                await self._queue.put(None)
+                return
+            await self._queue.put(
+                RealtimeSessionEvent(
+                    kind="reconnecting",
+                    attempt=self._reconnect_attempt,
+                    delay_seconds=delay,
+                    reason=reason,
+                )
+            )
+            await asyncio.sleep(delay)
+            if self._user_disconnected:
+                return
+            try:
+                await self._open_socket_and_setup()
+                return
+            except Exception as exc:
+                msg = str(exc)
+                if ReconnectBackoffPolicy.is_non_retryable_error(msg):
+                    await self._queue.put(RealtimeSessionEvent(kind="error", text=f"Authentication failed: {msg}"))
+                    await self._queue.put(RealtimeSessionEvent(kind="disconnected", reason=msg))
+                    await self._queue.put(None)
+                    return
 
     @staticmethod
     def parse_server_message(raw_data: bytes) -> list[RealtimeSessionEvent]:
@@ -177,6 +282,25 @@ class GeminiLiveClient:
             return []
 
         events: list[RealtimeSessionEvent] = []
+
+        resumption = root.get("sessionResumptionUpdate")
+        if isinstance(resumption, dict) and resumption.get("newHandle"):
+            events.append(
+                RealtimeSessionEvent(
+                    kind="sessionResumptionHandleUpdated",
+                    text=str(resumption["newHandle"]),
+                )
+            )
+
+        go_away = root.get("goAway")
+        if isinstance(go_away, dict):
+            raw_tl = str(go_away.get("timeLeft") or "").strip().rstrip("s")
+            try:
+                sec = float(raw_tl) if raw_tl else None
+            except ValueError:
+                sec = None
+            events.append(RealtimeSessionEvent(kind="serverGoAway", delay_seconds=sec))
+
         sc = root.get("serverContent")
         if isinstance(sc, dict):
             if sc.get("interrupted") is True:

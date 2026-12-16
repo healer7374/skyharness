@@ -18,18 +18,53 @@ public enum GeminiLiveError: Error, LocalizedError, Sendable {
     }
 }
 
+/// Pure, unit-testable exponential backoff policy for Gemini Live session reconnection.
+public struct ReconnectBackoffPolicy: Sendable, Equatable {
+    public var maxAttempts: Int
+    public var baseDelaySeconds: Double
+    public var maxDelaySeconds: Double
+
+    public init(maxAttempts: Int = 5, baseDelaySeconds: Double = 1.0, maxDelaySeconds: Double = 16.0) {
+        self.maxAttempts = max(0, maxAttempts)
+        self.baseDelaySeconds = max(0.2, baseDelaySeconds)
+        self.maxDelaySeconds = max(baseDelaySeconds, maxDelaySeconds)
+    }
+
+    public func delay(forAttempt attempt: Int) -> Double? {
+        guard attempt >= 1, attempt <= maxAttempts else { return nil }
+        let raw = baseDelaySeconds * pow(2.0, Double(attempt - 1))
+        return min(raw, maxDelaySeconds)
+    }
+
+    public static func isNonRetryableError(_ message: String) -> Bool {
+        let lower = message.lowercased()
+        let markers = [
+            "401", "403", "unauthorized", "forbidden",
+            "api_key_invalid", "invalid api key", "permission_denied",
+        ]
+        return markers.contains { lower.contains($0) }
+    }
+}
+
 /// Front-end `RealtimeSessionProvider` backed by the Google Gemini Live Bidi WebSocket API.
-/// Supports real-time 16kHz PCM audio upload, throttled JPEG screen frames, 24kHz PCM audio
-/// responses, live input/output transcripts, barge-in interruption, and Fast/Slow tool calls.
+/// Supports real-time 16kHz PCM audio upload, adaptive JPEG screen frames, 24kHz PCM playback,
+/// live transcripts, barge-in interruption, `sessionResumption` handles, and exponential backoff reconnect.
 public actor GeminiLiveClient: RealtimeSessionProvider {
     public nonisolated let providerKind: ProviderKind = .gemini
     public nonisolated let events: AsyncStream<RealtimeSessionEvent>
 
     private let endpoint: ProviderEndpointConfig
     private let credentialStore: CredentialStore
+    private let backoffPolicy: ReconnectBackoffPolicy
     private let continuation: AsyncStream<RealtimeSessionEvent>.Continuation
+
     private var webSocketTask: URLSessionWebSocketTask?
     private var receiveTask: Task<Void, Never>?
+    private var activeSystemInstruction: String = ""
+    private var activeAPIKey: String = ""
+    private var resumptionHandle: String?
+    private var userInitiatedDisconnect = false
+    private var consecutiveReconnects = 0
 
     public init(
         endpoint: ProviderEndpointConfig = ProviderEndpointConfig(
@@ -37,10 +72,12 @@ public actor GeminiLiveClient: RealtimeSessionProvider {
             baseURL: nil,
             model: "gemini-2.5-flash-native-audio-preview"
         ),
-        credentialStore: CredentialStore = KeychainCredentialStore()
+        credentialStore: CredentialStore = KeychainCredentialStore(),
+        backoffPolicy: ReconnectBackoffPolicy = ReconnectBackoffPolicy()
     ) {
         self.endpoint = endpoint
         self.credentialStore = credentialStore
+        self.backoffPolicy = backoffPolicy
         var captured: AsyncStream<RealtimeSessionEvent>.Continuation!
         self.events = AsyncStream { continuation in
             captured = continuation
@@ -52,31 +89,25 @@ public actor GeminiLiveClient: RealtimeSessionProvider {
         guard let apiKey = credentialStore.apiKey(for: .gemini), !apiKey.isEmpty else {
             throw GeminiLiveError.missingAPIKey
         }
-
-        let url = try buildWebSocketURL(apiKey: apiKey)
-        let session = URLSession(configuration: .default)
-        let task = session.webSocketTask(with: url)
-        self.webSocketTask = task
-        task.resume()
-
-        let setupPayload = buildSetupPayload(systemInstruction: systemInstruction)
-        try await sendJSON(setupPayload)
-
-        continuation.yield(.connected)
-        receiveTask = Task { [weak self] in
-            await self?.receiveLoop()
-        }
+        self.activeSystemInstruction = systemInstruction
+        self.activeAPIKey = apiKey
+        self.userInitiatedDisconnect = false
+        self.consecutiveReconnects = 0
+        try await openSocketAndSetup()
     }
 
     public func disconnect() async {
+        userInitiatedDisconnect = true
         receiveTask?.cancel()
         receiveTask = nil
         webSocketTask?.cancel(with: .normalClosure, reason: nil)
         webSocketTask = nil
+        resumptionHandle = nil
         continuation.yield(.disconnected(reason: "Client disconnected"))
     }
 
     public func sendAudioPCM(_ pcm16Data: Data) async throws {
+        guard webSocketTask != nil else { return }
         let payload: [String: Any] = [
             "realtimeInput": [
                 "mediaChunks": [
@@ -91,6 +122,7 @@ public actor GeminiLiveClient: RealtimeSessionProvider {
     }
 
     public func sendVideoFrameJPEG(_ jpegData: Data) async throws {
+        guard webSocketTask != nil else { return }
         let payload: [String: Any] = [
             "realtimeInput": [
                 "mediaChunks": [
@@ -148,6 +180,98 @@ public actor GeminiLiveClient: RealtimeSessionProvider {
         try await sendJSON(payload)
     }
 
+    // MARK: - Socket Lifecycle & Auto-Reconnect
+
+    private func openSocketAndSetup() async throws {
+        receiveTask?.cancel()
+        webSocketTask?.cancel(with: .goingAway, reason: nil)
+
+        let url = try buildWebSocketURL(apiKey: activeAPIKey)
+        let session = URLSession(configuration: .default)
+        let task = session.webSocketTask(with: url)
+        self.webSocketTask = task
+        task.resume()
+
+        let setupPayload = buildSetupPayload(
+            systemInstruction: activeSystemInstruction,
+            resumptionHandle: resumptionHandle
+        )
+        try await sendJSON(setupPayload)
+
+        consecutiveReconnects = 0
+        continuation.yield(.connected)
+        receiveTask = Task { [weak self] in
+            await self?.receiveLoop(for: task)
+        }
+    }
+
+    private func receiveLoop(for task: URLSessionWebSocketTask) async {
+        while !Task.isCancelled {
+            do {
+                let message = try await task.receive()
+                let data: Data?
+                switch message {
+                case .string(let text): data = Data(text.utf8)
+                case .data(let raw): data = raw
+                @unknown default: data = nil
+                }
+                if let data {
+                    for event in Self.parseServerMessage(data) {
+                        if case .sessionResumptionHandleUpdated(let handle) = event {
+                            self.resumptionHandle = handle
+                        }
+                        continuation.yield(event)
+                        if case .serverGoAway = event {
+                            await attemptReconnect(reason: "Server requested graceful reconnect (goAway)")
+                            return
+                        }
+                    }
+                }
+            } catch {
+                if Task.isCancelled || userInitiatedDisconnect {
+                    return
+                }
+                let errMsg = error.localizedDescription
+                if ReconnectBackoffPolicy.isNonRetryableError(errMsg) {
+                    continuation.yield(.error("Authentication failed: \(errMsg)"))
+                    continuation.yield(.disconnected(reason: errMsg))
+                    return
+                }
+                await attemptReconnect(reason: errMsg)
+                return
+            }
+        }
+    }
+
+    private func attemptReconnect(reason: String) async {
+        guard !userInitiatedDisconnect else { return }
+        webSocketTask = nil
+
+        while !Task.isCancelled && !userInitiatedDisconnect {
+            consecutiveReconnects += 1
+            guard let delay = backoffPolicy.delay(forAttempt: consecutiveReconnects) else {
+                continuation.yield(.error("Reconnect exhausted after \(backoffPolicy.maxAttempts) attempts: \(reason)"))
+                continuation.yield(.disconnected(reason: reason))
+                return
+            }
+            continuation.yield(.reconnecting(attempt: consecutiveReconnects, delaySeconds: delay))
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            guard !Task.isCancelled && !userInitiatedDisconnect else { return }
+
+            do {
+                try await openSocketAndSetup()
+                return
+            } catch {
+                let msg = error.localizedDescription
+                if ReconnectBackoffPolicy.isNonRetryableError(msg) {
+                    continuation.yield(.error("Authentication failed: \(msg)"))
+                    continuation.yield(.disconnected(reason: msg))
+                    return
+                }
+            }
+        }
+    }
+
     // MARK: - Testable Protocol Parser
 
     /// Pure parser decoding a Gemini Live Bidi WebSocket JSON frame into `RealtimeSessionEvent`s.
@@ -157,6 +281,16 @@ public actor GeminiLiveClient: RealtimeSessionProvider {
         }
 
         var parsed: [RealtimeSessionEvent] = []
+
+        if let resumption = root["sessionResumptionUpdate"] as? [String: Any],
+           let newHandle = resumption["newHandle"] as? String, !newHandle.isEmpty {
+            parsed.append(.sessionResumptionHandleUpdated(newHandle))
+        }
+
+        if let goAway = root["goAway"] as? [String: Any] {
+            let seconds = parseDurationSeconds(goAway["timeLeft"] as? String)
+            parsed.append(.serverGoAway(timeLeftSeconds: seconds))
+        }
 
         if let serverContent = root["serverContent"] as? [String: Any] {
             if let interrupted = serverContent["interrupted"] as? Bool, interrupted {
@@ -208,6 +342,15 @@ public actor GeminiLiveClient: RealtimeSessionProvider {
         return parsed
     }
 
+    private static func parseDurationSeconds(_ raw: String?) -> Double? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasSuffix("s") {
+            return Double(trimmed.dropLast())
+        }
+        return Double(trimmed)
+    }
+
     // MARK: - Internal Helpers
 
     private func buildWebSocketURL(apiKey: String) throws -> URL {
@@ -228,14 +371,19 @@ public actor GeminiLiveClient: RealtimeSessionProvider {
         return url
     }
 
-    private func buildSetupPayload(systemInstruction: String) -> [String: Any] {
+    public func buildSetupPayload(systemInstruction: String, resumptionHandle: String? = nil) -> [String: Any] {
         let modelPath = endpoint.model.hasPrefix("models/") ? endpoint.model : "models/\(endpoint.model)"
+        var resumptionConfig: [String: Any] = [:]
+        if let resumptionHandle, !resumptionHandle.isEmpty {
+            resumptionConfig["handle"] = resumptionHandle
+        }
         return [
             "setup": [
                 "model": modelPath,
                 "generationConfig": [
                     "responseModalities": ["AUDIO"],
                 ],
+                "sessionResumption": resumptionConfig,
                 "inputAudioTranscription": [String: Any](),
                 "outputAudioTranscription": [String: Any](),
                 "systemInstruction": [
@@ -257,32 +405,6 @@ public actor GeminiLiveClient: RealtimeSessionProvider {
         let data = try JSONSerialization.data(withJSONObject: object)
         guard let text = String(data: data, encoding: .utf8) else { return }
         try await webSocketTask.send(.string(text))
-    }
-
-    private func receiveLoop() async {
-        guard let webSocketTask else { return }
-        while !Task.isCancelled {
-            do {
-                let message = try await webSocketTask.receive()
-                let data: Data?
-                switch message {
-                case .string(let text): data = Data(text.utf8)
-                case .data(let raw): data = raw
-                @unknown default: data = nil
-                }
-                if let data {
-                    for event in Self.parseServerMessage(data) {
-                        continuation.yield(event)
-                    }
-                }
-            } catch {
-                if !Task.isCancelled {
-                    continuation.yield(.error(error.localizedDescription))
-                    continuation.yield(.disconnected(reason: error.localizedDescription))
-                }
-                break
-            }
-        }
     }
 
     public static func defaultSystemInstruction(mode: OperatingMode) -> String {

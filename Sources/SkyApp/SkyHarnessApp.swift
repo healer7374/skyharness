@@ -258,6 +258,22 @@ private struct ModelsConfigTab: View {
                 keyRow("Anthropic (ANTHROPIC_API_KEY)", provider: .anthropic, text: $anthropicKey)
                 keyRow("OpenAI-Compat (OPENAI_API_KEY)", provider: .openAICompatible, text: $openAIKey)
             }
+
+            Section("Adaptive Streaming & Persistence") {
+                LabeledContent("Frame Diff Threshold (MAD)") {
+                    Stepper(value: $controller.config.frameDiffThreshold, in: 1...30, step: 1) {
+                        Text("\(Int(controller.config.frameDiffThreshold))")
+                    }
+                }
+                LabeledContent("Static Idle Heartbeat") {
+                    Stepper(value: $controller.config.idleHeartbeatSeconds, in: 2...15, step: 1) {
+                        Text("\(Int(controller.config.idleHeartbeatSeconds))s")
+                    }
+                }
+                Button("Reset All Settings to Defaults", role: .destructive) {
+                    controller.resetConfiguration()
+                }
+            }
         }
         .formStyle(.grouped)
     }

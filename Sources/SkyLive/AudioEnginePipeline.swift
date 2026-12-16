@@ -25,6 +25,9 @@ public final class VoiceAudioPipeline: @unchecked Sendable {
     private let lock = NSLock()
     private var isRunning = false
     private var inputMuted = false
+    private var pendingPlaybackBuffers = 0
+    private var playbackGeneration = 0
+    private var onPlaybackIdle: (@Sendable () -> Void)?
 
     public init() {
         self.playbackFormat = AVAudioFormat(
@@ -33,6 +36,12 @@ public final class VoiceAudioPipeline: @unchecked Sendable {
             channels: 1,
             interleaved: false
         )!
+    }
+
+    public func setOnPlaybackIdle(_ callback: (@Sendable () -> Void)?) {
+        lock.lock()
+        onPlaybackIdle = callback
+        lock.unlock()
     }
 
     public static func hasMicrophonePermission() -> Bool {
@@ -157,7 +166,21 @@ public final class VoiceAudioPipeline: @unchecked Sendable {
         if !playerNode.isPlaying {
             playerNode.play()
         }
-        playerNode.scheduleBuffer(buffer, completionHandler: nil)
+        pendingPlaybackBuffers += 1
+        let gen = playbackGeneration
+        playerNode.scheduleBuffer(buffer) { [weak self] in
+            guard let self else { return }
+            var idleCallback: (@Sendable () -> Void)?
+            self.lock.lock()
+            if self.playbackGeneration == gen, self.pendingPlaybackBuffers > 0 {
+                self.pendingPlaybackBuffers -= 1
+                if self.pendingPlaybackBuffers == 0 {
+                    idleCallback = self.onPlaybackIdle
+                }
+            }
+            self.lock.unlock()
+            idleCallback?()
+        }
         lock.unlock()
     }
 
@@ -165,6 +188,8 @@ public final class VoiceAudioPipeline: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         guard isRunning else { return }
+        playbackGeneration += 1
+        pendingPlaybackBuffers = 0
         engine.inputNode.removeTap(onBus: 0)
         playerNode.stop()
         engine.stop()
@@ -176,6 +201,8 @@ public final class VoiceAudioPipeline: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         guard isRunning else { return }
+        playbackGeneration += 1
+        pendingPlaybackBuffers = 0
         playerNode.stop()
         playerNode.play()
     }

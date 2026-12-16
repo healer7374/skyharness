@@ -10,10 +10,11 @@ from PIL import Image
 from skyharness_win.cli.eval_cli import main as eval_cli_main
 from skyharness_win.control.interrupts import DoubleEscapeDetector, PhysicalTakeoverDetector
 from skyharness_win.control.win32_input import resolve_vk_code
-from skyharness_win.core.config import ProviderEndpointConfig, ProviderKind
+from skyharness_win.core.config import ConfigStore, ProviderEndpointConfig, ProviderKind, SkyConfig
 from skyharness_win.core.geometry import CoordinateMapper, DisplayGeometry, NormalizedPoint, NormalizedRect, ScreenRect
 from skyharness_win.core.models import (
     AnnotationItem,
+    AudioMonitoringMode,
     ControlAction,
     KeyModifier,
     OperatingMode,
@@ -24,8 +25,10 @@ from skyharness_win.core.models import (
     WorkerStepResult,
 )
 from skyharness_win.core.safety import HighRiskCategory, SafetyEvaluationContext, SafetyPolicyEngine
-from skyharness_win.live.gemini_live import GeminiLiveClient
+from skyharness_win.live.audio_pipeline import AdaptiveEchoGate, compute_pcm16_rms
+from skyharness_win.live.gemini_live import GeminiLiveClient, ReconnectBackoffPolicy
 from skyharness_win.trace.recorder import TraceLoader, TraceRecorder
+from skyharness_win.vision.adaptive_filter import AdaptiveFrameFilter
 from skyharness_win.vision.capture import apply_privacy_masks
 from skyharness_win.worker.dispatcher import FastPathToolDispatcher
 from skyharness_win.worker.providers import WorkerResponseParser
@@ -267,3 +270,104 @@ def test_trace_recorder_and_eval_cli_bench(tmp_path: Path, capsys: pytest.Captur
     assert rc == 0
     captured = capsys.readouterr().out
     assert "Summary: valid=1/1" in captured
+
+
+def test_config_store_round_trip(tmp_path: Path) -> None:
+    store = ConfigStore(tmp_path / "config.json")
+    cfg = SkyConfig(
+        operating_mode=OperatingMode.ACT,
+        audio_monitoring_mode=AudioMonitoringMode.HEADSET,
+        dry_run=True,
+        worker_provider=ProviderEndpointConfig(
+            kind=ProviderKind.OPENAI_COMPATIBLE,
+            model="qwen2.5-vl",
+            base_url="http://127.0.0.1:11434/v1",
+        ),
+        frame_diff_threshold=9.5,
+        idle_heartbeat_seconds=6.0,
+    )
+    store.save(cfg)
+    loaded = store.load()
+    assert loaded.operating_mode == OperatingMode.ACT
+    assert loaded.audio_monitoring_mode == AudioMonitoringMode.HEADSET
+    assert loaded.dry_run is True
+    assert loaded.worker_provider.base_url == "http://127.0.0.1:11434/v1"
+    assert loaded.frame_diff_threshold == 9.5
+    assert loaded.idle_heartbeat_seconds == 6.0
+
+    store.reset()
+    assert store.load().operating_mode == OperatingMode.GUIDE
+
+
+def test_adaptive_frame_filter_pil_fingerprints() -> None:
+    flt = AdaptiveFrameFilter(change_threshold=6.0, idle_heartbeat_seconds=5.0)
+    img1 = Image.new("RGB", (64, 64), color=(100, 100, 100))
+    img_near = Image.new("RGB", (64, 64), color=(102, 102, 102))
+    img_moved = Image.new("RGB", (64, 64), color=(150, 150, 150))
+
+    fp1 = AdaptiveFrameFilter.grayscale_fingerprint_16x16(img1)
+    fp_near = AdaptiveFrameFilter.grayscale_fingerprint_16x16(img_near)
+    fp_moved = AdaptiveFrameFilter.grayscale_fingerprint_16x16(img_moved)
+
+    assert flt.evaluate(fp1, 10.0).reason == "initial"
+    assert flt.evaluate(fp_near, 11.0).should_emit is False
+    assert flt.evaluate(fp_near, 12.0, force_refresh=True).reason == "forcedRefresh"
+    assert flt.evaluate(fp_near, 14.0).should_emit is False
+    assert flt.evaluate(fp_near, 17.5).reason == "idleHeartbeat"
+    assert flt.evaluate(fp_moved, 18.0).reason == "motionDetected"
+
+
+def test_adaptive_echo_gate_speaker_vs_headset() -> None:
+    import array
+
+    def make_pcm(amplitude: int, samples: int = 320) -> bytes:
+        return array.array("h", [amplitude] * samples).tobytes()
+
+    speaker_chunk = make_pcm(4000)  # ~0.122 RMS
+    echo_mic = make_pcm(3000)  # ~0.091 RMS (below 1.75x speaker output -> suppressed)
+    loud_human_mic = make_pcm(14000)  # ~0.427 RMS (breaks through for barge-in)
+    quiet_human_mic = make_pcm(1200)  # ~0.036 RMS
+
+    assert compute_pcm16_rms(speaker_chunk) > 0.1
+
+    gate = AdaptiveEchoGate(mode=AudioMonitoringMode.SPEAKER, echo_ratio=1.75, hangover_seconds=0.25)
+    gate.observe_output_chunk(speaker_chunk, timestamp=10.0)
+    gate.observe_output_chunk(speaker_chunk, timestamp=10.05)
+
+    # Suppress echo during playback and within 250ms hangover
+    assert gate.should_transmit_input(echo_mic, timestamp=10.08, is_output_playing=True) is False
+    assert gate.should_transmit_input(echo_mic, timestamp=10.20, is_output_playing=False) is False
+    # Allow loud human voice to interrupt immediately
+    assert gate.should_transmit_input(loud_human_mic, timestamp=10.08, is_output_playing=True) is True
+    # After hangover passes, quiet speech passes freely
+    assert gate.should_transmit_input(quiet_human_mic, timestamp=10.50, is_output_playing=False) is True
+
+    # Headset mode always allows full-duplex input
+    gate.mode = AudioMonitoringMode.HEADSET
+    assert gate.should_transmit_input(quiet_human_mic, timestamp=10.08, is_output_playing=True) is True
+
+
+def test_reconnect_backoff_and_session_resumption() -> None:
+    policy = ReconnectBackoffPolicy(max_attempts=5, base_delay_seconds=1.0, max_delay_seconds=16.0)
+    assert policy.delay_for_attempt(1) == 1.0
+    assert policy.delay_for_attempt(3) == 4.0
+    assert policy.delay_for_attempt(5) == 16.0
+    assert policy.delay_for_attempt(6) is None
+    assert ReconnectBackoffPolicy.is_non_retryable_error("HTTP 401 Unauthorized") is True
+    assert ReconnectBackoffPolicy.is_non_retryable_error("Connection reset by peer") is False
+
+    client = GeminiLiveClient()
+    setup = client.build_setup_payload("hi", resumption_handle="hdl-123")
+    assert setup["setup"]["sessionResumption"]["handle"] == "hdl-123"
+
+    raw = json.dumps(
+        {
+            "sessionResumptionUpdate": {"newHandle": "hdl-456"},
+            "goAway": {"timeLeft": "45s"},
+        }
+    ).encode("utf-8")
+    evts = GeminiLiveClient.parse_server_message(raw)
+    assert len(evts) == 2
+    assert evts[0].kind == "sessionResumptionHandleUpdated" and evts[0].text == "hdl-456"
+    assert evts[1].kind == "serverGoAway" and evts[1].delay_seconds == 45.0
+

@@ -1,4 +1,5 @@
 from .config import (
+    ConfigStore,
     CredentialStore,
     KeyringCredentialStore,
     PrivacyConfig,
@@ -10,6 +11,7 @@ from .geometry import CoordinateMapper, DisplayGeometry, NormalizedPoint, Normal
 from .models import (
     AnnotationItem,
     AnnotationStyle,
+    AudioMonitoringMode,
     ControlAction,
     KeyModifier,
     LiveSessionState,

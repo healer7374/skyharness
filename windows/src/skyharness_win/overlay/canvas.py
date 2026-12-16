@@ -56,6 +56,25 @@ def _build_canvas_class():  # type: ignore[no-untyped-def]
             self.show()
             exclude_hwnd_from_capture(int(self.winId()))
 
+        def attach_to_geometry(self, geometry: object) -> None:
+            """Dynamically repositions the single click-through overlay window to match
+            the active captured `DisplayGeometry` across multi-monitor setups."""
+            frame = getattr(geometry, "global_frame", None)
+            if frame is None:
+                self.attach_to_primary_screen()
+                return
+            dpr = max(1.0, float(self.devicePixelRatioF()))
+            rect = QtCore.QRect(
+                int(round(frame.x / dpr)),
+                int(round(frame.y / dpr)),
+                max(100, int(round(frame.width / dpr))),
+                max(100, int(round(frame.height / dpr))),
+            )
+            if self.geometry() != rect:
+                self.setGeometry(rect)
+            self.show()
+            exclude_hwnd_from_capture(int(self.winId()))
+
         def show_annotation(self, item: AnnotationItem) -> None:
             if not self.isVisible():
                 self.attach_to_primary_screen()

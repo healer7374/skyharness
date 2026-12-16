@@ -5,6 +5,7 @@ import ctypes
 import io
 import os
 import sys
+import time
 from collections.abc import AsyncIterator
 from pathlib import Path
 
@@ -14,6 +15,7 @@ from PIL import Image, ImageDraw
 from ..core.config import PrivacyConfig
 from ..core.geometry import DisplayGeometry, ScreenRect
 from ..core.models import CapturedFrame, ScreenFrameMetadata
+from .adaptive_filter import AdaptiveFrameFilter, FrameRefreshSignal
 
 
 def enable_per_monitor_dpi_awareness() -> None:
@@ -238,18 +240,86 @@ class ScreenCaptureService:
             jpeg_quality,
         )
 
+    def capture_frame_if_changed_sync(
+        self,
+        privacy: PrivacyConfig,
+        frame_filter: AdaptiveFrameFilter,
+        timestamp: float,
+        force_refresh: bool = False,
+        max_dimension: int = 1024,
+        jpeg_quality: int = 65,
+    ) -> CapturedFrame | None:
+        with mss.mss() as sct:
+            monitors = sct.monitors
+            mon_idx = privacy.monitor_index
+            if mon_idx < 0 or mon_idx >= len(monitors):
+                mon_idx = 1 if len(monitors) > 1 else 0
+            mon = monitors[mon_idx]
+            raw = sct.grab(mon)
+            image = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+            display_frame = ScreenRect(
+                x=float(mon["left"]),
+                y=float(mon["top"]),
+                width=float(mon["width"]),
+                height=float(mon["height"]),
+            )
+
+        blocked_rects = find_privacy_window_rects(privacy.excluded_processes)
+        masked_image, masked_count = apply_privacy_masks(image, display_frame, blocked_rects)
+
+        fp = AdaptiveFrameFilter.grayscale_fingerprint_16x16(masked_image)
+        decision = frame_filter.evaluate(fp, timestamp=timestamp, force_refresh=force_refresh)
+        if not decision.should_emit:
+            return None
+
+        longest = max(masked_image.width, masked_image.height)
+        if max_dimension > 0 and longest > max_dimension:
+            ratio = max_dimension / float(longest)
+            target_size = (
+                max(2, int(round(masked_image.width * ratio))),
+                max(2, int(round(masked_image.height * ratio))),
+            )
+            masked_image = masked_image.resize(target_size, Image.Resampling.LANCZOS)
+
+        buf = io.BytesIO()
+        masked_image.save(buf, format="JPEG", quality=min(max(jpeg_quality, 15), 95))
+        jpeg_bytes = buf.getvalue()
+
+        geometry = DisplayGeometry(display_id=mon_idx, global_frame=display_frame, scale_factor=1.0)
+        metadata = ScreenFrameMetadata(
+            display_geometry=geometry,
+            excluded_processes=list(privacy.excluded_processes),
+            masked_window_count=masked_count,
+            byte_count=len(jpeg_bytes),
+        )
+        return CapturedFrame(jpeg_bytes=jpeg_bytes, metadata=metadata)
+
     async def frame_stream(
         self,
         privacy: PrivacyConfig,
         fps: float = 1.0,
         max_dimension: int = 1024,
         jpeg_quality: int = 65,
+        change_threshold: float = 6.0,
+        idle_heartbeat_seconds: float = 5.0,
+        refresh_signal: FrameRefreshSignal | None = None,
     ) -> AsyncIterator[CapturedFrame]:
         interval = 1.0 / min(max(fps, 0.2), 5.0)
+        frame_filter = AdaptiveFrameFilter(
+            change_threshold=change_threshold,
+            idle_heartbeat_seconds=idle_heartbeat_seconds,
+        )
         while True:
-            yield await self.capture_frame(
-                privacy=privacy,
-                max_dimension=max_dimension,
-                jpeg_quality=jpeg_quality,
+            force = await refresh_signal.consume_pending() if refresh_signal else False
+            frame = await asyncio.to_thread(
+                self.capture_frame_if_changed_sync,
+                privacy,
+                frame_filter,
+                time.monotonic(),
+                force,
+                max_dimension,
+                jpeg_quality,
             )
+            if frame is not None:
+                yield frame
             await asyncio.sleep(interval)

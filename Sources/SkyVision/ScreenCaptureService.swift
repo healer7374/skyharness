@@ -204,28 +204,44 @@ public actor ScreenCaptureService {
         return CapturedFrame(jpegData: jpegData, metadata: metadata)
     }
 
-    /// Produces a throttled stream of privacy-filtered JPEG frames suitable for Gemini Live video input.
+    /// Produces a throttled stream of privacy-filtered JPEG frames with adaptive frame differencing:
+    /// emits at `fps` during screen motion, drops to `idleHeartbeatSeconds` when static, and emits
+    /// immediately whenever `refreshSignal` is triggered (e.g. user speech or post-action).
     public nonisolated func frameStream(
         scope: CaptureScope,
         privacy: PrivacyConfig,
         fps: Double = 1.0,
         maxDimension: Int = 1024,
-        jpegQuality: Double = 0.65
+        jpegQuality: Double = 0.65,
+        changeThreshold: Double = 6.0,
+        idleHeartbeatSeconds: Double = 5.0,
+        refreshSignal: FrameRefreshSignal? = nil
     ) -> AsyncThrowingStream<CapturedFrame, Error> {
         let clampedFPS = min(max(fps, 0.2), 5.0)
         let intervalNs = UInt64((1.0 / clampedFPS) * 1_000_000_000)
 
         return AsyncThrowingStream { continuation in
             let task = Task {
+                var filter = AdaptiveFrameFilter(
+                    changeThreshold: changeThreshold,
+                    idleHeartbeatSeconds: idleHeartbeatSeconds
+                )
                 while !Task.isCancelled {
                     do {
-                        let frame = try await self.captureFrame(
+                        let force = await (refreshSignal?.consumePendingRefresh() ?? false)
+                        let now = ProcessInfo.processInfo.systemUptime
+                        let captured = try await self.captureFrameIfChanged(
                             scope: scope,
                             privacy: privacy,
                             maxDimension: maxDimension,
-                            jpegQuality: jpegQuality
+                            jpegQuality: jpegQuality,
+                            filter: &filter,
+                            at: now,
+                            forceRefresh: force
                         )
-                        continuation.yield(frame)
+                        if let captured {
+                            continuation.yield(captured)
+                        }
                         try await Task.sleep(nanoseconds: intervalNs)
                     } catch is CancellationError {
                         break
@@ -240,6 +256,85 @@ public actor ScreenCaptureService {
                 task.cancel()
             }
         }
+    }
+
+    private func captureFrameIfChanged(
+        scope: CaptureScope,
+        privacy: PrivacyConfig,
+        maxDimension: Int,
+        jpegQuality: Double,
+        filter: inout AdaptiveFrameFilter,
+        at timestamp: TimeInterval,
+        forceRefresh: Bool
+    ) async throws -> CapturedFrame? {
+        guard Self.hasPermission() else {
+            throw SkyVisionError.permissionDenied
+        }
+
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        let excludedSet = buildExcludedBundleSet(privacy.excludedBundleIDs)
+        let excludedApps = content.applications.filter { excludedSet.contains($0.bundleIdentifier) }
+
+        let scFilter: SCContentFilter
+        let geometry: DisplayGeometry
+        switch scope {
+        case .activeDisplay:
+            guard let display = selectActiveDisplay(from: content.displays) else {
+                throw SkyVisionError.noDisplayAvailable
+            }
+            scFilter = SCContentFilter(display: display, excludingApplications: excludedApps, exceptingWindows: [])
+            geometry = Self.geometry(for: display)
+        case .display(let displayID):
+            guard let display = content.displays.first(where: { $0.displayID == displayID }) ?? content.displays.first else {
+                throw SkyVisionError.noDisplayAvailable
+            }
+            scFilter = SCContentFilter(display: display, excludingApplications: excludedApps, exceptingWindows: [])
+            geometry = Self.geometry(for: display)
+        case .window(let windowID, _):
+            guard let window = content.windows.first(where: { $0.windowID == windowID }) else {
+                throw SkyVisionError.windowNotFound(windowID)
+            }
+            if let bundle = window.owningApplication?.bundleIdentifier, excludedSet.contains(bundle) {
+                throw SkyVisionError.privacyBlockedWindow(bundle)
+            }
+            scFilter = SCContentFilter(desktopIndependentWindow: window)
+            geometry = DisplayGeometry(
+                displayID: CGMainDisplayID(),
+                globalFrame: ScreenRect(window.frame),
+                scaleFactor: Self.scaleFactor(for: CGMainDisplayID())
+            )
+        }
+
+        let config = SCStreamConfiguration()
+        let (targetW, targetH) = Self.scaledDimensions(
+            pixelWidth: geometry.pixelWidth,
+            pixelHeight: geometry.pixelHeight,
+            maxDimension: maxDimension
+        )
+        config.width = targetW
+        config.height = targetH
+        config.showsCursor = true
+        config.capturesAudio = false
+
+        let cgImage = try await SCScreenshotManager.captureImage(contentFilter: scFilter, configuration: config)
+        let fingerprint = AdaptiveFrameFilter.grayscaleFingerprint16x16(from: cgImage)
+        let decision = filter.evaluate(fingerprint: fingerprint, at: timestamp, forceRefresh: forceRefresh)
+        guard decision.shouldEmit else {
+            return nil
+        }
+
+        guard let jpegData = Self.encodeJPEG(cgImage, quality: jpegQuality) else {
+            throw SkyVisionError.imageEncodingFailed
+        }
+
+        let metadata = ScreenFrameMetadata(
+            displayGeometry: geometry,
+            capturedAt: Date(),
+            scope: scope,
+            excludedBundleIDs: Array(excludedSet).sorted(),
+            byteCount: jpegData.count
+        )
+        return CapturedFrame(jpegData: jpegData, metadata: metadata)
     }
 
     // MARK: - Helpers

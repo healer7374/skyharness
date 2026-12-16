@@ -95,6 +95,7 @@ let package = Package(
                 "SkyControl",
                 "SkyLive",
                 "SkyTrace",
+                "SkyVision",
                 "SkyWorker",
             ]
         ),

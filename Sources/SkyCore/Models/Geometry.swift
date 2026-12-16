@@ -158,4 +158,20 @@ public enum CoordinateMapper {
         let vy = (point.y / NormalizedPoint.scale) * Double(viewSize.height)
         return CGPoint(x: vx, y: vy)
     }
+
+    /// Converts a macOS Quartz global top-left-origin `CGRect` (used by `CGDisplayBounds`,
+    /// `ScreenCaptureKit`, `CGEvent`, and `AXUIElement`) into an AppKit bottom-left-origin
+    /// `CGRect` suitable for positioning an `NSPanel` / `NSWindow` on any display.
+    public static func globalQuartzRectToAppKitRect(
+        _ quartzRect: CGRect,
+        primaryDisplayHeight: Double
+    ) -> CGRect {
+        let appKitY = primaryDisplayHeight - (Double(quartzRect.origin.y) + Double(quartzRect.size.height))
+        return CGRect(
+            x: Double(quartzRect.origin.x),
+            y: appKitY,
+            width: Double(quartzRect.size.width),
+            height: Double(quartzRect.size.height)
+        )
+    }
 }

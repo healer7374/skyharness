@@ -98,7 +98,7 @@ private struct FloatingHUDView: View {
     private var statusColor: Color {
         switch viewModel.sessionState {
         case .idle: return .gray
-        case .connecting: return .yellow
+        case .connecting, .reconnecting: return .yellow
         case .listening: return .cyan
         case .speaking: return .green
         case .executingFastAction, .runningWorkerTask: return .orange

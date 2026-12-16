@@ -32,6 +32,8 @@ public final class SkyAppController: ObservableObject {
     public let overlayController = AnnotationOverlayController()
 
     private let captureService = ScreenCaptureService()
+    private let frameRefreshSignal = FrameRefreshSignal()
+    private let configStore = ConfigurationStore()
     private let axInspector = AccessibilityInspector()
     private let safetyEngine = SafetyPolicyEngine()
     private let credentialStore = KeychainCredentialStore()
@@ -41,6 +43,7 @@ public final class SkyAppController: ObservableObject {
     private let interruptCoordinator: SafetyInterruptCoordinator
     private let interruptMonitor: GlobalInterruptMonitor
     private let inputExecutor: InputExecutor
+    private var cancellables: Set<AnyCancellable> = []
 
     private var traceRecorder: TraceRecorder?
     private var liveClient: GeminiLiveClient?
@@ -51,6 +54,9 @@ public final class SkyAppController: ObservableObject {
     private var confirmationContinuation: CheckedContinuation<Bool, Never>?
 
     public init() {
+        let loadedConfig = configStore.load()
+        self.config = loadedConfig
+
         let bounds = CGDisplayBounds(CGMainDisplayID())
         self.latestGeometry = DisplayGeometry(
             displayID: CGMainDisplayID(),
@@ -59,20 +65,40 @@ public final class SkyAppController: ObservableObject {
         )
 
         let coordinator = SafetyInterruptCoordinator(
-            doubleEscIntervalMs: 450,
-            takeoverThresholdPt: 48.0
+            doubleEscIntervalMs: loadedConfig.doubleEscIntervalMs,
+            takeoverThresholdPt: loadedConfig.takeoverMoveThresholdPt
         )
         self.interruptCoordinator = coordinator
         self.interruptMonitor = GlobalInterruptMonitor(coordinator: coordinator)
         self.inputExecutor = InputExecutor(syntheticObserver: coordinator)
 
         configureCallbacks()
+        bindConfigPersistence()
         refreshPermissions()
         setupTraceRecorder()
         refreshTraceSessions()
         interruptMonitor.start()
         hotkeyManager.start()
-        appendLog("SkyHarness ready — press ⌃Space to toggle live session, double-Esc to stop.")
+        appendLog("SkyHarness ready (config loaded from \(configStore.fileURL.lastPathComponent)).")
+    }
+
+    private func bindConfigPersistence() {
+        $config
+            .dropFirst()
+            .debounce(for: .milliseconds(300), scheduler: RunLoop.main)
+            .sink { [weak self] updated in
+                guard let self else { return }
+                try? self.configStore.save(updated)
+            }
+            .store(in: &cancellables)
+    }
+
+    public func resetConfiguration() {
+        try? configStore.reset()
+        config = SkyConfiguration()
+        hudController.viewModel.operatingMode = config.operatingMode
+        hudController.viewModel.dryRun = config.dryRun
+        appendLog("Configuration reset to defaults.")
     }
 
     private func configureCallbacks() {
@@ -107,6 +133,18 @@ public final class SkyAppController: ObservableObject {
         }
         vm.onDenyConfirmation = { [weak self] in
             self?.resolveConfirmation(approved: false)
+        }
+
+        audioPipeline.setOnPlaybackIdle { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.isLiveSessionActive else { return }
+                if self.hudController.viewModel.sessionState == .speaking {
+                    self.hudController.viewModel.sessionState = .listening
+                    self.hudController.viewModel.subtitle = self.config.voiceTriggerMode == .pushToTalk
+                        ? "Hold Right Option to speak"
+                        : "Listening..."
+                }
+            }
         }
     }
 
@@ -217,14 +255,27 @@ public final class SkyAppController: ObservableObject {
         videoStreamTask?.cancel()
         let scope = config.privacy.captureScope
         let privacy = config.privacy
-        let stream = captureService.frameStream(scope: scope, privacy: privacy, fps: 1.0, maxDimension: 1024, jpegQuality: 0.65)
+        let stream = captureService.frameStream(
+            scope: scope,
+            privacy: privacy,
+            fps: 1.0,
+            maxDimension: 1024,
+            jpegQuality: 0.65,
+            changeThreshold: config.frameDiffThreshold,
+            idleHeartbeatSeconds: config.idleHeartbeatSeconds,
+            refreshSignal: frameRefreshSignal
+        )
 
         videoStreamTask = Task { [weak self] in
             guard let self else { return }
             do {
                 for try await frame in stream {
                     if Task.isCancelled { break }
-                    self.latestGeometry = frame.metadata.displayGeometry
+                    let geom = frame.metadata.displayGeometry
+                    if geom != self.latestGeometry {
+                        self.latestGeometry = geom
+                        self.overlayController.attach(to: geom)
+                    }
                     try? await client.sendVideoFrameJPEG(frame.jpegData)
                 }
             } catch {
@@ -239,6 +290,9 @@ public final class SkyAppController: ObservableObject {
         hudController.viewModel.subtitle = isPressed
             ? "Speaking (Push-to-Talk)..."
             : "Hold Right Option to speak"
+        if isPressed {
+            Task { await frameRefreshSignal.requestImmediateFrame() }
+        }
         if let client = liveClient {
             Task {
                 try? await client.sendActivitySignal(active: isPressed)
@@ -250,6 +304,19 @@ public final class SkyAppController: ObservableObject {
         switch event {
         case .connected:
             hudController.viewModel.sessionState = .listening
+            await frameRefreshSignal.requestImmediateFrame()
+
+        case .reconnecting(let attempt, let delay):
+            hudController.viewModel.sessionState = .reconnecting
+            hudController.viewModel.subtitle = "Reconnecting (#\(attempt)) in \(Int(delay))s..."
+            appendLog("Gemini Live reconnecting (attempt \(attempt), backoff \(Int(delay))s)...")
+
+        case .sessionResumptionHandleUpdated:
+            appendLog("Updated Gemini Live session resumption handle.")
+
+        case .serverGoAway(let seconds):
+            let desc = seconds.map { "\(Int($0))s" } ?? "soon"
+            appendLog("Gemini Live server goAway received (timeLeft: \(desc)); preparing seamless reconnect.")
 
         case .audioOutputPCM(let pcm24k):
             hudController.viewModel.sessionState = .speaking
@@ -257,6 +324,7 @@ public final class SkyAppController: ObservableObject {
 
         case .inputTranscript(let text, let isFinal):
             hudController.viewModel.subtitle = "You: \(text)"
+            await frameRefreshSignal.requestImmediateFrame()
             if isFinal {
                 recordTrace(kind: .transcript, summary: "User: \(text)")
             }
@@ -271,6 +339,7 @@ public final class SkyAppController: ObservableObject {
             audioPipeline.flushPlayback()
             hudController.viewModel.sessionState = .listening
             hudController.viewModel.subtitle = "Interrupted — listening..."
+            await frameRefreshSignal.requestImmediateFrame()
             appendLog("Voice barge-in detected; flushed audio playback.")
 
         case .toolCallRequested(let call):
@@ -431,6 +500,7 @@ public final class SkyAppController: ObservableObject {
         }
         do {
             try await inputExecutor.execute(action, displayGeometry: latestGeometry, axSnapshot: axSnapshot)
+            await frameRefreshSignal.requestImmediateFrame()
             recordTrace(kind: .actionExecuted, summary: "FastPath executed \(action)")
             return "{\"status\":\"ok\"}"
         } catch {
@@ -466,7 +536,12 @@ public final class SkyAppController: ObservableObject {
                 let privacy = await MainActor.run { self.config.privacy }
                 let frame = try await self.captureService.captureFrame(scope: scope, privacy: privacy)
                 let geometry = frame.metadata.displayGeometry
-                await MainActor.run { self.latestGeometry = geometry }
+                await MainActor.run {
+                    if self.latestGeometry != geometry {
+                        self.latestGeometry = geometry
+                        self.overlayController.attach(to: geometry)
+                    }
+                }
                 let ax = await MainActor.run {
                     self.axInspector.captureFrontmostWindow(displayGeometry: geometry)
                 }
@@ -712,7 +787,7 @@ public final class SkyAppController: ObservableObject {
     // MARK: - M1/M3 Native Self-Test Demos
 
     public func runOverlayDemo() {
-        overlayController.attach()
+        overlayController.attach(to: latestGeometry)
         overlayController.show(
             AnnotationItem(
                 rect: NormalizedRect(x: 360, y: 260, width: 280, height: 140),

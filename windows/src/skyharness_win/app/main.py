@@ -8,7 +8,7 @@ from pathlib import Path
 
 from ..core.config import ProviderKind
 from ..core.geometry import NormalizedPoint, NormalizedRect
-from ..core.models import AnnotationItem, AnnotationStyle, OperatingMode, VoiceTriggerMode
+from ..core.models import AnnotationItem, AnnotationStyle, AudioMonitoringMode, OperatingMode, VoiceTriggerMode
 from ..core.safety import HighRiskCategory
 from ..trace.recorder import TraceLoader, TraceRecorder
 from ..vision.capture import enable_per_monitor_dpi_awareness
@@ -37,6 +37,7 @@ def main() -> None:
         capture_summary_signal = QtCore.Signal(str)
         uia_summary_signal = QtCore.Signal(str)
         traces_changed_signal = QtCore.Signal()
+        overlay_geometry_signal = QtCore.Signal(object)
 
     app = QtWidgets.QApplication(sys.argv)
     app.setApplicationName("SkyHarness for Windows")
@@ -54,6 +55,7 @@ def main() -> None:
         on_capture_summary=bridge.capture_summary_signal.emit,
         on_uia_summary=bridge.uia_summary_signal.emit,
         on_traces_changed=bridge.traces_changed_signal.emit,
+        on_overlay_geometry=bridge.overlay_geometry_signal.emit,
     )
     orch = SkyWindowsOrchestrator(loop=loop, callbacks=callbacks)
 
@@ -68,6 +70,7 @@ def main() -> None:
     bridge.show_annotation_signal.connect(canvas.show_annotation)
     bridge.clear_annotations_signal.connect(canvas.clear_all)
     bridge.hud_signal.connect(hud.update_state)
+    bridge.overlay_geometry_signal.connect(canvas.attach_to_geometry)
 
     # Main Control Center Window
     window = QtWidgets.QMainWindow()
@@ -87,24 +90,43 @@ def main() -> None:
 
     mode_combo = QtWidgets.QComboBox()
     mode_combo.addItems(["Guide (Visual Only)", "Act (Execute)"])
+    mode_combo.setCurrentIndex(0 if orch.config.operating_mode == OperatingMode.GUIDE else 1)
     mode_combo.currentIndexChanged.connect(
-        lambda idx: setattr(orch.config, "operating_mode", OperatingMode.GUIDE if idx == 0 else OperatingMode.ACT)
+        lambda idx: (
+            setattr(orch.config, "operating_mode", OperatingMode.GUIDE if idx == 0 else OperatingMode.ACT),
+            orch.save_config(),
+        )
     )
     header.addWidget(mode_combo)
 
     trig_combo = QtWidgets.QComboBox()
     trig_combo.addItems(["Toggle Session", "Push-to-Talk"])
+    trig_combo.setCurrentIndex(0 if orch.config.voice_trigger_mode == VoiceTriggerMode.TOGGLE_SESSION else 1)
     trig_combo.currentIndexChanged.connect(
-        lambda idx: setattr(
-            orch.config,
-            "voice_trigger_mode",
-            VoiceTriggerMode.TOGGLE_SESSION if idx == 0 else VoiceTriggerMode.PUSH_TO_TALK,
+        lambda idx: (
+            setattr(
+                orch.config,
+                "voice_trigger_mode",
+                VoiceTriggerMode.TOGGLE_SESSION if idx == 0 else VoiceTriggerMode.PUSH_TO_TALK,
+            ),
+            orch.save_config(),
         )
     )
     header.addWidget(trig_combo)
 
+    audio_combo = QtWidgets.QComboBox()
+    audio_combo.addItems(["Speaker (Echo Gate)", "Headset (Full Duplex)"])
+    audio_combo.setCurrentIndex(0 if orch.config.audio_monitoring_mode == AudioMonitoringMode.SPEAKER else 1)
+    audio_combo.currentIndexChanged.connect(
+        lambda idx: orch.set_audio_monitoring_mode(
+            AudioMonitoringMode.SPEAKER if idx == 0 else AudioMonitoringMode.HEADSET
+        )
+    )
+    header.addWidget(audio_combo)
+
     dry_check = QtWidgets.QCheckBox("Dry-Run")
-    dry_check.toggled.connect(lambda v: setattr(orch.config, "dry_run", v))
+    dry_check.setChecked(orch.config.dry_run)
+    dry_check.toggled.connect(lambda v: (setattr(orch.config, "dry_run", v), orch.save_config()))
     header.addWidget(dry_check)
 
     live_btn = QtWidgets.QPushButton("Start / Stop Live")
@@ -204,19 +226,21 @@ def main() -> None:
     form = QtWidgets.QFormLayout(tab2)
 
     live_model_edit = QtWidgets.QLineEdit(orch.config.live_provider.model)
-    live_model_edit.textChanged.connect(lambda v: setattr(orch.config.live_provider, "model", v.strip()))
+    live_model_edit.textChanged.connect(lambda v: (setattr(orch.config.live_provider, "model", v.strip()), orch.save_config()))
     form.addRow("Gemini Live Model:", live_model_edit)
 
-    live_url_edit = QtWidgets.QLineEdit("")
+    live_url_edit = QtWidgets.QLineEdit(orch.config.live_provider.base_url or "")
     live_url_edit.setPlaceholderText("Optional custom Base URL")
-    live_url_edit.textChanged.connect(lambda v: setattr(orch.config.live_provider, "base_url", v.strip() or None))
+    live_url_edit.textChanged.connect(lambda v: (setattr(orch.config.live_provider, "base_url", v.strip() or None), orch.save_config()))
     form.addRow("Gemini Live Base URL:", live_url_edit)
 
     worker_provider_combo = QtWidgets.QComboBox()
-    for p in ProviderKind:
+    for i, p in enumerate(ProviderKind):
         worker_provider_combo.addItem(p.display_name, p)
+        if p == orch.config.worker_provider.kind:
+            worker_provider_combo.setCurrentIndex(i)
     worker_model_edit = QtWidgets.QLineEdit(orch.config.worker_provider.model)
-    worker_url_edit = QtWidgets.QLineEdit("")
+    worker_url_edit = QtWidgets.QLineEdit(orch.config.worker_provider.base_url or "")
     worker_url_edit.setPlaceholderText("Optional custom Base URL (OpenRouter / Ollama / Gateway)")
 
     def _on_worker_provider(idx: int) -> None:
@@ -228,13 +252,31 @@ def main() -> None:
             ProviderKind.OPENAI_COMPATIBLE: "gpt-4.1",
         }
         worker_model_edit.setText(defaults[kind])
+        orch.save_config()
 
     worker_provider_combo.currentIndexChanged.connect(_on_worker_provider)
-    worker_model_edit.textChanged.connect(lambda v: setattr(orch.config.worker_provider, "model", v.strip()))
-    worker_url_edit.textChanged.connect(lambda v: setattr(orch.config.worker_provider, "base_url", v.strip() or None))
+    worker_model_edit.textChanged.connect(lambda v: (setattr(orch.config.worker_provider, "model", v.strip()), orch.save_config()))
+    worker_url_edit.textChanged.connect(lambda v: (setattr(orch.config.worker_provider, "base_url", v.strip() or None), orch.save_config()))
     form.addRow("Worker Provider:", worker_provider_combo)
     form.addRow("Worker Model ID:", worker_model_edit)
     form.addRow("Worker Base URL:", worker_url_edit)
+
+    diff_spin = QtWidgets.QSpinBox()
+    diff_spin.setRange(1, 30)
+    diff_spin.setValue(int(orch.config.frame_diff_threshold))
+    diff_spin.valueChanged.connect(lambda v: (setattr(orch.config, "frame_diff_threshold", float(v)), orch.save_config()))
+    form.addRow("Frame Diff Threshold (MAD):", diff_spin)
+
+    heartbeat_spin = QtWidgets.QSpinBox()
+    heartbeat_spin.setRange(2, 15)
+    heartbeat_spin.setSuffix(" s")
+    heartbeat_spin.setValue(int(orch.config.idle_heartbeat_seconds))
+    heartbeat_spin.valueChanged.connect(lambda v: (setattr(orch.config, "idle_heartbeat_seconds", float(v)), orch.save_config()))
+    form.addRow("Static Idle Heartbeat:", heartbeat_spin)
+
+    reset_btn = QtWidgets.QPushButton("Reset All Settings to Defaults")
+    reset_btn.clicked.connect(orch.reset_config)
+    form.addRow("", reset_btn)
 
     for provider in ProviderKind:
         row = QtWidgets.QHBoxLayout()

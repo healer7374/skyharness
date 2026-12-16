@@ -120,6 +120,7 @@ def _build_hud_class():  # type: ignore[no-untyped-def]
             colors = {
                 LiveSessionState.IDLE: "#9CA3AF",
                 LiveSessionState.CONNECTING: "#FACC15",
+                LiveSessionState.RECONNECTING: "#FACC15",
                 LiveSessionState.LISTENING: "#38BDF8",
                 LiveSessionState.SPEAKING: "#34D399",
                 LiveSessionState.EXECUTING_FAST_ACTION: "#FB923C",

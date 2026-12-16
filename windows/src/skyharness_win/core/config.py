@@ -1,13 +1,16 @@
 from __future__ import annotations
 
+import json
 import os
+import sys
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Protocol
+from pathlib import Path
+from typing import Any, Protocol
 
 import keyring
 
-from .models import OperatingMode, VoiceTriggerMode
+from .models import AudioMonitoringMode, OperatingMode, VoiceTriggerMode
 
 
 class ProviderKind(str, Enum):
@@ -59,6 +62,7 @@ class PrivacyConfig:
 class SkyConfig:
     operating_mode: OperatingMode = OperatingMode.GUIDE
     voice_trigger_mode: VoiceTriggerMode = VoiceTriggerMode.TOGGLE_SESSION
+    audio_monitoring_mode: AudioMonitoringMode = AudioMonitoringMode.SPEAKER
     dry_run: bool = False
     live_provider: ProviderEndpointConfig = field(
         default_factory=lambda: ProviderEndpointConfig(
@@ -78,6 +82,118 @@ class SkyConfig:
     trace_enabled: bool = True
     double_esc_interval_ms: int = 450
     takeover_move_threshold_px: float = 48.0
+    frame_diff_threshold: float = 6.0
+    idle_heartbeat_seconds: float = 5.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "operatingMode": self.operating_mode.value,
+            "voiceTriggerMode": self.voice_trigger_mode.value,
+            "audioMonitoringMode": self.audio_monitoring_mode.value,
+            "dryRun": self.dry_run,
+            "liveProvider": {
+                "kind": self.live_provider.kind.value,
+                "model": self.live_provider.model,
+                "baseURL": self.live_provider.base_url,
+            },
+            "workerProvider": {
+                "kind": self.worker_provider.kind.value,
+                "model": self.worker_provider.model,
+                "baseURL": self.worker_provider.base_url,
+            },
+            "privacy": {
+                "excludedProcesses": list(self.privacy.excluded_processes),
+                "monitorIndex": self.privacy.monitor_index,
+            },
+            "traceEnabled": self.trace_enabled,
+            "doubleEscIntervalMs": self.double_esc_interval_ms,
+            "takeoverMoveThresholdPx": self.takeover_move_threshold_px,
+            "frameDiffThreshold": self.frame_diff_threshold,
+            "idleHeartbeatSeconds": self.idle_heartbeat_seconds,
+        }
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> SkyConfig:
+        defaults = cls()
+        try:
+            op_mode = OperatingMode(raw.get("operatingMode", defaults.operating_mode.value))
+        except ValueError:
+            op_mode = defaults.operating_mode
+        try:
+            trig = VoiceTriggerMode(raw.get("voiceTriggerMode", defaults.voice_trigger_mode.value))
+        except ValueError:
+            trig = defaults.voice_trigger_mode
+        try:
+            audio_mode = AudioMonitoringMode(raw.get("audioMonitoringMode", defaults.audio_monitoring_mode.value))
+        except ValueError:
+            audio_mode = defaults.audio_monitoring_mode
+
+        lp_raw = raw.get("liveProvider") or {}
+        wp_raw = raw.get("workerProvider") or {}
+        priv_raw = raw.get("privacy") or {}
+
+        live_provider = ProviderEndpointConfig(
+            kind=ProviderKind(lp_raw.get("kind", defaults.live_provider.kind.value)),
+            model=str(lp_raw.get("model") or defaults.live_provider.model),
+            base_url=lp_raw.get("baseURL"),
+        )
+        worker_provider = ProviderEndpointConfig(
+            kind=ProviderKind(wp_raw.get("kind", defaults.worker_provider.kind.value)),
+            model=str(wp_raw.get("model") or defaults.worker_provider.model),
+            base_url=wp_raw.get("baseURL"),
+        )
+        privacy = PrivacyConfig(
+            excluded_processes=list(priv_raw.get("excludedProcesses") or defaults.privacy.excluded_processes),
+            monitor_index=int(priv_raw.get("monitorIndex", defaults.privacy.monitor_index)),
+        )
+        return cls(
+            operating_mode=op_mode,
+            voice_trigger_mode=trig,
+            audio_monitoring_mode=audio_mode,
+            dry_run=bool(raw.get("dryRun", defaults.dry_run)),
+            live_provider=live_provider,
+            worker_provider=worker_provider,
+            privacy=privacy,
+            trace_enabled=bool(raw.get("traceEnabled", defaults.trace_enabled)),
+            double_esc_interval_ms=int(raw.get("doubleEscIntervalMs", defaults.double_esc_interval_ms)),
+            takeover_move_threshold_px=float(raw.get("takeoverMoveThresholdPx", defaults.takeover_move_threshold_px)),
+            frame_diff_threshold=float(raw.get("frameDiffThreshold", defaults.frame_diff_threshold)),
+            idle_heartbeat_seconds=float(raw.get("idleHeartbeatSeconds", defaults.idle_heartbeat_seconds)),
+        )
+
+
+class ConfigStore:
+    """Persists non-secret `SkyConfig` JSON to `%LOCALAPPDATA%\\SkyHarness\\config.json`.
+    API keys remain exclusively in Windows Credential Manager / environment variables."""
+
+    def __init__(self, file_path: Path | None = None) -> None:
+        self.file_path = file_path or self.default_file_path()
+
+    @staticmethod
+    def default_file_path() -> Path:
+        if sys.platform == "win32":
+            base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+            return base / "SkyHarness" / "config.json"
+        return Path.home() / "Library" / "Application Support" / "SkyHarness" / "config.json"
+
+    def load(self) -> SkyConfig:
+        if not self.file_path.exists():
+            return SkyConfig()
+        try:
+            raw = json.loads(self.file_path.read_text(encoding="utf-8"))
+            return SkyConfig.from_dict(raw) if isinstance(raw, dict) else SkyConfig()
+        except Exception:
+            return SkyConfig()
+
+    def save(self, config: SkyConfig) -> None:
+        self.file_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.file_path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(config.to_dict(), indent=2, sort_keys=True), encoding="utf-8")
+        tmp.replace(self.file_path)
+
+    def reset(self) -> None:
+        if self.file_path.exists():
+            self.file_path.unlink()
 
 
 class CredentialStore(Protocol):

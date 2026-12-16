@@ -30,6 +30,9 @@ public struct RealtimeToolResponse: Codable, Sendable, Equatable {
 
 public enum RealtimeSessionEvent: Sendable {
     case connected
+    case reconnecting(attempt: Int, delaySeconds: Double)
+    case sessionResumptionHandleUpdated(String)
+    case serverGoAway(timeLeftSeconds: Double?)
     case audioOutputPCM(Data)
     case inputTranscript(String, isFinal: Bool)
     case outputTranscript(String, isFinal: Bool)

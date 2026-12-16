@@ -4,6 +4,7 @@ import SkyControl
 import SkyCore
 import SkyLive
 import SkyTrace
+import SkyVision
 import SkyWorker
 import Testing
 
@@ -427,5 +428,96 @@ struct SkyHarnessTests {
         let prompt = WorkerResponseParser.buildUserPrompt(for: obs)
         #expect(prompt.contains("Username"))
         #expect(!prompt.contains("Master Secret"))
+    }
+
+    // MARK: - Stability & UX Optimizations (Config, Frame Diff, Reconnect, Multi-Display)
+
+    @Test("CoordinateMapper converts Quartz top-left rects to AppKit bottom-left across displays")
+    func quartzToAppKitMultiDisplay() {
+        let primaryH = 900.0
+        let primary = CoordinateMapper.globalQuartzRectToAppKitRect(
+            CGRect(x: 0, y: 0, width: 1440, height: 900),
+            primaryDisplayHeight: primaryH
+        )
+        #expect(primary == CGRect(x: 0, y: 0, width: 1440, height: 900))
+
+        // Secondary display positioned directly ABOVE primary (Quartz y = -1080)
+        let above = CoordinateMapper.globalQuartzRectToAppKitRect(
+            CGRect(x: 0, y: -1080, width: 1920, height: 1080),
+            primaryDisplayHeight: primaryH
+        )
+        #expect(above == CGRect(x: 0, y: 900, width: 1920, height: 1080))
+
+        // Secondary display positioned BELOW primary (Quartz y = 900)
+        let below = CoordinateMapper.globalQuartzRectToAppKitRect(
+            CGRect(x: -200, y: 900, width: 1920, height: 1080),
+            primaryDisplayHeight: primaryH
+        )
+        #expect(below == CGRect(x: -200, y: -1080, width: 1920, height: 1080))
+    }
+
+    @Test("ConfigurationStore persists non-secret settings and resets cleanly")
+    func configurationPersistenceRoundTrip() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("skyharness-cfg-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let store = ConfigurationStore(fileURL: tempDir.appendingPathComponent("config.json"))
+        var cfg = SkyConfiguration()
+        cfg.operatingMode = .act
+        cfg.audioMonitoringMode = .headset
+        cfg.frameDiffThreshold = 11.0
+        cfg.idleHeartbeatSeconds = 7.0
+        cfg.workerProvider = ProviderEndpointConfig(kind: .anthropic, baseURL: "https://proxy.example.com", model: "claude-sonnet-4-20250514")
+
+        try store.save(cfg)
+        let loaded = store.load()
+        #expect(loaded == cfg)
+
+        try store.reset()
+        #expect(store.load() == SkyConfiguration())
+    }
+
+    @Test("AdaptiveFrameFilter skips static frames, emits on motion, heartbeat, or forceRefresh")
+    func adaptiveFrameFilterBehavior() {
+        var filter = AdaptiveFrameFilter(changeThreshold: 6.0, idleHeartbeatSeconds: 5.0)
+        let flat100 = [UInt8](repeating: 100, count: 256)
+        let flat102 = [UInt8](repeating: 102, count: 256) // MAD = 2 < 6
+        let flat130 = [UInt8](repeating: 130, count: 256) // MAD = 30 >= 6
+
+        #expect(filter.evaluate(fingerprint: flat100, at: 10.0).reason == .initial)
+        #expect(filter.evaluate(fingerprint: flat102, at: 11.0).shouldEmit == false)
+        #expect(filter.evaluate(fingerprint: flat102, at: 12.0, forceRefresh: true).reason == .forcedRefresh)
+        #expect(filter.evaluate(fingerprint: flat102, at: 14.0).shouldEmit == false)
+        #expect(filter.evaluate(fingerprint: flat102, at: 17.5).reason == .idleHeartbeat)
+        #expect(filter.evaluate(fingerprint: flat130, at: 18.0).reason == .motionDetected)
+    }
+
+    @Test("ReconnectBackoffPolicy computes exponential delays and rejects auth failures")
+    func reconnectBackoffAndSessionResumptionParsing() {
+        let policy = ReconnectBackoffPolicy(maxAttempts: 5, baseDelaySeconds: 1.0, maxDelaySeconds: 16.0)
+        #expect(policy.delay(forAttempt: 1) == 1.0)
+        #expect(policy.delay(forAttempt: 2) == 2.0)
+        #expect(policy.delay(forAttempt: 5) == 16.0)
+        #expect(policy.delay(forAttempt: 6) == nil)
+        #expect(ReconnectBackoffPolicy.isNonRetryableError("HTTP 403 Forbidden: API_KEY_INVALID") == true)
+        #expect(ReconnectBackoffPolicy.isNonRetryableError("The network connection was lost") == false)
+
+        let msg = """
+        {
+          "sessionResumptionUpdate": { "newHandle": "resume-xyz-99", "resumable": true },
+          "goAway": { "timeLeft": "30s" }
+        }
+        """
+        let events = GeminiLiveClient.parseServerMessage(Data(msg.utf8))
+        #expect(events.count == 2)
+        var handleFound: String?
+        var goAwaySec: Double?
+        for e in events {
+            if case .sessionResumptionHandleUpdated(let h) = e { handleFound = h }
+            if case .serverGoAway(let s) = e { goAwaySec = s }
+        }
+        #expect(handleFound == "resume-xyz-99")
+        #expect(goAwaySec == 30.0)
     }
 }

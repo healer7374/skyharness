@@ -61,6 +61,7 @@ public struct PrivacyConfig: Codable, Sendable, Equatable {
 public struct SkyConfiguration: Codable, Sendable, Equatable {
     public var operatingMode: OperatingMode
     public var voiceTriggerMode: VoiceTriggerMode
+    public var audioMonitoringMode: AudioMonitoringMode
     public var dryRun: Bool
     public var liveProvider: ProviderEndpointConfig
     public var workerProvider: ProviderEndpointConfig
@@ -68,10 +69,13 @@ public struct SkyConfiguration: Codable, Sendable, Equatable {
     public var traceEnabled: Bool
     public var doubleEscIntervalMs: Int
     public var takeoverMoveThresholdPt: Double
+    public var frameDiffThreshold: Double
+    public var idleHeartbeatSeconds: Double
 
     public init(
         operatingMode: OperatingMode = .guide,
         voiceTriggerMode: VoiceTriggerMode = .toggleSession,
+        audioMonitoringMode: AudioMonitoringMode = .speaker,
         dryRun: Bool = false,
         liveProvider: ProviderEndpointConfig = ProviderEndpointConfig(
             kind: .gemini,
@@ -86,10 +90,13 @@ public struct SkyConfiguration: Codable, Sendable, Equatable {
         privacy: PrivacyConfig = PrivacyConfig(),
         traceEnabled: Bool = true,
         doubleEscIntervalMs: Int = 450,
-        takeoverMoveThresholdPt: Double = 48.0
+        takeoverMoveThresholdPt: Double = 48.0,
+        frameDiffThreshold: Double = 6.0,
+        idleHeartbeatSeconds: Double = 5.0
     ) {
         self.operatingMode = operatingMode
         self.voiceTriggerMode = voiceTriggerMode
+        self.audioMonitoringMode = audioMonitoringMode
         self.dryRun = dryRun
         self.liveProvider = liveProvider
         self.workerProvider = workerProvider
@@ -97,6 +104,49 @@ public struct SkyConfiguration: Codable, Sendable, Equatable {
         self.traceEnabled = traceEnabled
         self.doubleEscIntervalMs = doubleEscIntervalMs
         self.takeoverMoveThresholdPt = takeoverMoveThresholdPt
+        self.frameDiffThreshold = frameDiffThreshold
+        self.idleHeartbeatSeconds = idleHeartbeatSeconds
+    }
+}
+
+/// Persists non-secret `SkyConfiguration` settings as JSON in Application Support
+/// (`~/Library/Application Support/SkyHarness/config.json`). API keys remain exclusively in Keychain.
+public struct ConfigurationStore: Sendable {
+    public let fileURL: URL
+
+    public init(fileURL: URL = ConfigurationStore.defaultFileURL()) {
+        self.fileURL = fileURL
+    }
+
+    public static func defaultFileURL() -> URL {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSTemporaryDirectory())
+        return appSupport
+            .appendingPathComponent("SkyHarness", isDirectory: true)
+            .appendingPathComponent("config.json")
+    }
+
+    public func load() -> SkyConfiguration {
+        guard let data = try? Data(contentsOf: fileURL),
+              let decoded = try? JSONDecoder().decode(SkyConfiguration.self, from: data) else {
+            return SkyConfiguration()
+        }
+        return decoded
+    }
+
+    public func save(_ config: SkyConfiguration) throws {
+        let dir = fileURL.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let data = try encoder.encode(config)
+        try data.write(to: fileURL, options: .atomic)
+    }
+
+    public func reset() throws {
+        if FileManager.default.fileExists(atPath: fileURL.path) {
+            try FileManager.default.removeItem(at: fileURL)
+        }
     }
 }
 

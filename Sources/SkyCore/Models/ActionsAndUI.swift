@@ -14,6 +14,13 @@ public enum VoiceTriggerMode: String, Codable, Sendable, CaseIterable {
     case pushToTalk
 }
 
+public enum AudioMonitoringMode: String, Codable, Sendable, CaseIterable {
+    /// Speaker output mode (enables echo protection / AEC).
+    case speaker
+    /// Headphones / headset mode (full-duplex low-threshold barge-in).
+    case headset
+}
+
 public enum CaptureScope: Codable, Sendable, Equatable, Hashable {
     case activeDisplay
     case display(id: UInt32)
@@ -251,6 +258,7 @@ public enum ControlAction: Codable, Sendable, Equatable {
 public enum LiveSessionState: String, Codable, Sendable {
     case idle
     case connecting
+    case reconnecting
     case listening
     case speaking
     case executingFastAction

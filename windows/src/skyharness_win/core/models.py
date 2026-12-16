@@ -19,6 +19,11 @@ class VoiceTriggerMode(str, Enum):
     PUSH_TO_TALK = "pushToTalk"
 
 
+class AudioMonitoringMode(str, Enum):
+    SPEAKER = "speaker"
+    HEADSET = "headset"
+
+
 class MouseButton(str, Enum):
     LEFT = "left"
     RIGHT = "right"
@@ -38,6 +43,7 @@ class KeyModifier(str, Enum):
 class LiveSessionState(str, Enum):
     IDLE = "idle"
     CONNECTING = "connecting"
+    RECONNECTING = "reconnecting"
     LISTENING = "listening"
     SPEAKING = "speaking"
     EXECUTING_FAST_ACTION = "executingFastAction"
@@ -213,12 +219,14 @@ class RealtimeToolResponse:
 
 @dataclass(frozen=True)
 class RealtimeSessionEvent:
-    kind: str  # connected, audioOutputPCM, inputTranscript, outputTranscript, toolCallRequested, interrupted, disconnected, error
+    kind: str  # connected, reconnecting, sessionResumptionHandleUpdated, serverGoAway, audioOutputPCM, inputTranscript, outputTranscript, toolCallRequested, interrupted, disconnected, error
     audio_pcm: bytes | None = None
     text: str | None = None
     is_final: bool = False
     tool_call: RealtimeToolCall | None = None
     reason: str | None = None
+    attempt: int | None = None
+    delay_seconds: float | None = None
 
 
 @dataclass

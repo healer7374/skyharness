@@ -9,11 +9,12 @@ from dataclasses import dataclass
 from ..control.interrupts import GlobalInterruptAndHotkeyMonitor, SafetyInterruptCoordinator
 from ..control.uia_inspector import UIAutomationInspector, get_foreground_process_info
 from ..control.win32_input import Win32InputExecutor
-from ..core.config import KeyringCredentialStore, ProviderKind, SkyConfig
+from ..core.config import ConfigStore, KeyringCredentialStore, ProviderKind, SkyConfig
 from ..core.geometry import DisplayGeometry, NormalizedPoint, NormalizedRect, ScreenRect
 from ..core.models import (
     AnnotationItem,
     AnnotationStyle,
+    AudioMonitoringMode,
     ControlAction,
     LiveSessionState,
     OperatingMode,
@@ -26,6 +27,7 @@ from ..core.safety import HighRiskCategory, SafetyEvaluationContext, SafetyPolic
 from ..live.audio_pipeline import VoiceAudioPipeline
 from ..live.gemini_live import GeminiLiveClient
 from ..trace.recorder import TraceRecorder
+from ..vision.adaptive_filter import FrameRefreshSignal
 from ..vision.capture import ScreenCaptureService
 from ..worker.dispatcher import FastPathToolDispatcher
 from ..worker.providers import WorkerProviderFactory
@@ -41,6 +43,7 @@ class UIEventCallbacks:
     on_capture_summary: Callable[[str], None]
     on_uia_summary: Callable[[str], None]
     on_traces_changed: Callable[[], None]
+    on_overlay_geometry: Callable[[DisplayGeometry], None] | None = None
 
 
 class SkyWindowsOrchestrator:
@@ -50,12 +53,17 @@ class SkyWindowsOrchestrator:
     def __init__(self, loop: asyncio.AbstractEventLoop, callbacks: UIEventCallbacks) -> None:
         self.loop = loop
         self.callbacks = callbacks
-        self.config = SkyConfig()
+        self.config_store = ConfigStore()
+        self.config = self.config_store.load()
         self.credentials = KeyringCredentialStore()
         self.capture_service = ScreenCaptureService()
+        self.frame_refresh_signal = FrameRefreshSignal()
         self.uia_inspector = UIAutomationInspector()
         self.safety = SafetyPolicyEngine()
-        self.audio = VoiceAudioPipeline()
+        self.audio = VoiceAudioPipeline(monitoring_mode=self.config.audio_monitoring_mode)
+        self.audio.set_on_playback_idle(
+            lambda: self.loop.call_soon_threadsafe(self._on_audio_playback_idle)
+        )
         self.worker_runner = WorkerTaskRunner(safety_policy=self.safety)
 
         self.interrupt_coordinator = SafetyInterruptCoordinator(
@@ -170,15 +178,55 @@ class SkyWindowsOrchestrator:
             self.trace_recorder.record("sessionEnded", "Live session stopped")
             self.callbacks.on_traces_changed()
 
+    def save_config(self) -> None:
+        try:
+            self.config_store.save(self.config)
+        except Exception as exc:
+            self.callbacks.on_log(f"Config save failed: {exc}")
+
+    def reset_config(self) -> None:
+        self.config_store.reset()
+        self.config = SkyConfig()
+        self.audio.set_monitoring_mode(self.config.audio_monitoring_mode)
+        self.callbacks.on_log("Configuration reset to defaults.")
+
+    def set_audio_monitoring_mode(self, mode: AudioMonitoringMode) -> None:
+        self.config.audio_monitoring_mode = mode
+        self.audio.set_monitoring_mode(mode)
+        self.save_config()
+        self.callbacks.on_log(f"Audio monitoring mode -> {mode.value}")
+
+    def _on_audio_playback_idle(self) -> None:
+        if self.is_live_active and self._state == LiveSessionState.SPEAKING:
+            subtitle = (
+                "Hold Right Alt to speak"
+                if self.config.voice_trigger_mode == VoiceTriggerMode.PUSH_TO_TALK
+                else "Listening..."
+            )
+            self._update_hud(LiveSessionState.LISTENING, subtitle)
+
     async def _video_loop(self, client: GeminiLiveClient) -> None:
-        async for frame in self.capture_service.frame_stream(self.config.privacy, fps=1.0, max_dimension=1024):
-            self._latest_geometry = frame.metadata.display_geometry
+        async for frame in self.capture_service.frame_stream(
+            self.config.privacy,
+            fps=1.0,
+            max_dimension=1024,
+            change_threshold=self.config.frame_diff_threshold,
+            idle_heartbeat_seconds=self.config.idle_heartbeat_seconds,
+            refresh_signal=self.frame_refresh_signal,
+        ):
+            geom = frame.metadata.display_geometry
+            if geom != self._latest_geometry:
+                self._latest_geometry = geom
+                if self.callbacks.on_overlay_geometry:
+                    self.callbacks.on_overlay_geometry(geom)
             await client.send_video_frame_jpeg(frame.jpeg_bytes)
 
     async def handle_push_to_talk(self, pressed: bool) -> None:
         if not self.is_live_active or self.config.voice_trigger_mode != VoiceTriggerMode.PUSH_TO_TALK:
             return
         self.audio.set_input_muted(not pressed)
+        if pressed:
+            await self.frame_refresh_signal.request_immediate_frame()
         self._update_hud(
             LiveSessionState.LISTENING,
             "Speaking (Push-to-Talk)..." if pressed else "Hold Right Alt to speak",
@@ -187,11 +235,24 @@ class SkyWindowsOrchestrator:
             await self._live_client.send_activity_signal(active=pressed)
 
     async def _handle_live_event(self, event: RealtimeSessionEvent, client: GeminiLiveClient) -> None:
-        if event.kind == "audioOutputPCM" and event.audio_pcm:
+        if event.kind == "connected":
+            self._update_hud(LiveSessionState.LISTENING, "Connected — listening...")
+            await self.frame_refresh_signal.request_immediate_frame()
+        elif event.kind == "reconnecting":
+            attempt = event.attempt or 1
+            delay = int(event.delay_seconds or 1)
+            self._update_hud(LiveSessionState.RECONNECTING, f"Reconnecting (#{attempt}) in {delay}s...")
+            self.callbacks.on_log(f"Gemini Live reconnecting (attempt {attempt}, backoff {delay}s)...")
+        elif event.kind == "sessionResumptionHandleUpdated":
+            self.callbacks.on_log("Updated Gemini Live session resumption handle.")
+        elif event.kind == "serverGoAway":
+            self.callbacks.on_log("Gemini Live server goAway received; preparing seamless reconnect.")
+        elif event.kind == "audioOutputPCM" and event.audio_pcm:
             self._update_hud(LiveSessionState.SPEAKING, "Speaking...")
             self.audio.enqueue_output_pcm24k(event.audio_pcm)
         elif event.kind == "inputTranscript" and event.text:
             self._update_hud(LiveSessionState.LISTENING, f"You: {event.text}")
+            await self.frame_refresh_signal.request_immediate_frame()
             if event.is_final and self.trace_recorder:
                 self.trace_recorder.record("transcript", f"User: {event.text}")
         elif event.kind == "outputTranscript" and event.text:
@@ -201,9 +262,14 @@ class SkyWindowsOrchestrator:
         elif event.kind == "interrupted":
             self.audio.flush_playback()
             self._update_hud(LiveSessionState.LISTENING, "Interrupted — listening...")
+            await self.frame_refresh_signal.request_immediate_frame()
             self.callbacks.on_log("Voice barge-in detected; flushed audio playback.")
         elif event.kind == "toolCallRequested" and event.tool_call:
             await self._handle_tool_call(event.tool_call, client)
+        elif event.kind == "error" and event.text:
+            self.callbacks.on_log(f"Live error: {event.text}")
+            if self.trace_recorder:
+                self.trace_recorder.record("error", event.text)
 
     async def _handle_tool_call(self, call: RealtimeToolCall, client: GeminiLiveClient) -> None:
         self.callbacks.on_log(f"Live tool call: {call.name}")
@@ -288,6 +354,7 @@ class SkyWindowsOrchestrator:
         try:
             self._virtual_desktop = self.capture_service.virtual_desktop_bounds()
             await self.input_executor.execute(action, self._latest_geometry, self._virtual_desktop, None)
+            await self.frame_refresh_signal.request_immediate_frame()
             if self.trace_recorder:
                 self.trace_recorder.record("actionExecuted", f"FastPath executed {action.kind}")
             return '{"status":"ok"}'
@@ -434,6 +501,7 @@ class SkyWindowsOrchestrator:
         self.config.operating_mode = (
             OperatingMode.ACT if self.config.operating_mode == OperatingMode.GUIDE else OperatingMode.GUIDE
         )
+        self.save_config()
         self._update_hud(self._state, f"Mode -> {self.config.operating_mode.value}")
 
     async def run_screen_capture_demo(self) -> None:

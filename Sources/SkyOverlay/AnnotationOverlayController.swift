@@ -51,15 +51,31 @@ public final class AnnotationOverlayController {
 
     public func attach(to screen: NSScreen? = NSScreen.main) {
         guard let targetScreen = screen ?? NSScreen.screens.first else { return }
+        attach(toAppKitFrame: targetScreen.frame)
+    }
 
+    /// Dynamically positions the single click-through transparent overlay to align 1:1 with the
+    /// currently captured display or window (`DisplayGeometry` in Quartz global top-left space).
+    public func attach(to geometry: DisplayGeometry) {
+        let primaryHeight = Double(CGDisplayBounds(CGMainDisplayID()).height)
+        let appKitFrame = CoordinateMapper.globalQuartzRectToAppKitRect(
+            geometry.globalFrame.cgRect,
+            primaryDisplayHeight: primaryHeight
+        )
+        attach(toAppKitFrame: appKitFrame)
+    }
+
+    private func attach(toAppKitFrame frame: NSRect) {
         if let existing = panel {
-            existing.setFrame(targetScreen.frame, display: true)
+            if existing.frame != frame {
+                existing.setFrame(frame, display: true)
+            }
             existing.orderFrontRegardless()
             return
         }
 
         let panel = NSPanel(
-            contentRect: targetScreen.frame,
+            contentRect: frame,
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
